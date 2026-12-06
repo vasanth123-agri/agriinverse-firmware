@@ -88,11 +88,11 @@
 //  SECTION 2 — NODE IDENTITY  (EDIT THESE PER PHYSICAL NODE)
 // =============================================================================
 
-#define NODE_ID  4   // Unique mesh/VId for physical valve controller 6
+#define NODE_ID  2   // Unique mesh/VId for physical valve controller 6
 #define MY_VID   NODE_ID                                  // 1..15, unique per node
-#define MY_DID   "DId4"                             // human-readable label
-#define MY_FID   "cmswukkav000d420ine0pfxmw"         // farm id
-#define MY_BID   "cmswuklzh000h420ih0axdrgj"         // block id
+#define MY_DID   "DId2"                             // human-readable label
+#define MY_FID   "cmswv2gnx001342b0b6bj1bwd"         // farm id
+#define MY_BID   "cmswv2i62001742b00omppsyk"         // block id
 #define MY_UID   "66"                                // same across the whole farm
 
 #define GATEWAY_ID  0xBB
