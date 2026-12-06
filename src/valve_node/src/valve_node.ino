@@ -88,10 +88,11 @@
 //  SECTION 2 — NODE IDENTITY  (EDIT THESE PER PHYSICAL NODE)
 // =============================================================================
 
-#define MY_VID   3                                  // 1..15, unique per node
-#define MY_DID   "DId3"                             // human-readable label
-#define MY_FID   "cmswv2gnx001342b0b6bj1bwd"         // farm id
-#define MY_BID   "cmswv2i62001742b00omppsyk"         // block id
+#define NODE_ID  6   // Unique mesh/VId for physical valve controller 6
+#define MY_VID   NODE_ID                                  // 1..15, unique per node
+#define MY_DID   "DId6"                             // human-readable label
+#define MY_FID   "cmswukkav000d420ine0pfxmw"         // farm id
+#define MY_BID   "cmswuklzh000h420ih0axdrgj"         // block id
 #define MY_UID   "66"                                // same across the whole farm
 
 #define GATEWAY_ID  0xBB
@@ -630,610 +631,559 @@ void batteryService() {
 }
 
 // =============================================================================
-//  SECTION 4 — MESH / HOP / DUTY-CYCLE SETTINGS
-// =============================================================================
 
-#define DEFAULT_HOP_COUNT     6
-#define MIN_TX_GAP_MS         800
-#define RSSI_STRONG           -60
-#define RSSI_WEAK              -120
-#define RSSI_DELAY_MIN_MS      40
-#define RSSI_DELAY_MAX_MS      300
-
-#define ACK_PRE_DELAY_MS      700
-#define ACK_REPEATS           1
 
 // =============================================================================
-//  SECTION 5 — DEDUPE CACHE  (by msgId, not by content)
+// AgriInverse Mesh Node v1.0 — parent-based routing, source-routed commands
+// Board: ESP32 + SX1278 433 MHz. TB6612 PWMA/PWMB/STBY hardwired to 3.3V.
 // =============================================================================
 
-#define SEEN_CACHE_SIZE   24
-#define SEEN_EXPIRE_MS    30000UL
+#define BROADCAST_ID     0xD1
+#define MAX_HOPS         8
+#define NEIGHBOR_COUNT   24
+#define TX_QUEUE_COUNT   8
+#define SEEN_COUNT       32
+#define NEIGHBOR_TTL_MS  35000UL
+#define LINK_ACK_MS      900UL
+#define LINK_RETRIES     3
+#define ROUTE_ADV_MS     10000UL
+#define ROUTE_TTL        8
+#define PULSE_TAIL_MS    60UL
 
-struct SeenEntry { uint32_t msgId; unsigned long seenAt; bool used; };
-SeenEntry seenCache[SEEN_CACHE_SIZE];
-int seenIdx = 0;
-
-bool alreadySeen(uint32_t msgId) {
-    unsigned long now = millis();
-    for (int i = 0; i < SEEN_CACHE_SIZE; i++) {
-        if (seenCache[i].used &&
-            seenCache[i].msgId == msgId &&
-            (now - seenCache[i].seenAt) < SEEN_EXPIRE_MS)
-            return true;
-    }
-    return false;
-}
-void markSeen(uint32_t msgId) {
-    seenCache[seenIdx] = { msgId, millis(), true };
-    seenIdx = (seenIdx + 1) % SEEN_CACHE_SIZE;
-}
-
-uint32_t lastExecutedCmdMsgId = 0;
-uint32_t lastExecutedOtaMsgId = 0;
-
-String last4(const char* s) {
-    String str(s);
-    int len = str.length();
-    return (len <= 4) ? str : str.substring(len - 4);
-}
-String myFid4 = last4(MY_FID);
-String myBid4 = last4(MY_BID);
-
-// =============================================================================
-//  SECTION 6 — DUTY CYCLE GUARD
-// =============================================================================
-
-unsigned long lastTxMs = 0;
-bool canTransmit() { return (millis() - lastTxMs) >= MIN_TX_GAP_MS; }
-void recordTx()     { lastTxMs = millis(); }
-
-// =============================================================================
-//  SECTION 7 — VALVE STATE PERSISTENCE (NVS)
-// =============================================================================
-
-void loadValveState() {
-    Preferences p;
-    p.begin("valve-state", true);
-    valveStateA = (ValveState)p.getInt("A", VS_UNKNOWN);
-    valveStateB = (ValveState)p.getInt("B", VS_UNKNOWN);
-    p.end();
-    Serial.printf("💾 Loaded valve state — A:%d B:%d\n", valveStateA, valveStateB);
-}
-void saveValveState(const String& valve, ValveState state) {
-    Preferences p;
-    p.begin("valve-state", false);
-    p.putInt(valve.c_str(), (int)state);
-    p.end();
-}
-bool isRedundant(const String& valve, const String& cmd) {
-    ValveState cur = (valve == "A") ? valveStateA : valveStateB;
-    if (cur == VS_UNKNOWN) return false;
-    if (cmd == "open"  && cur == VS_OPEN)   return true;
-    if (cmd == "close" && cur == VS_CLOSED) return true;
-    return false;
-}
-void updateState(const String& valve, const String& cmd) {
-    ValveState next = (cmd == "open") ? VS_OPEN : VS_CLOSED;
-    if (valve == "A") valveStateA = next; else valveStateB = next;
-    saveValveState(valve, next);
-}
-
-// =============================================================================
-//  SECTION 8 — RSSI-WEIGHTED FORWARD DELAY
-// =============================================================================
-
-int rssiForwardDelay(int rssi) {
-    int clamped = constrain(rssi, RSSI_WEAK, RSSI_STRONG);
-    int base = map(clamped, RSSI_WEAK, RSSI_STRONG, RSSI_DELAY_MAX_MS, RSSI_DELAY_MIN_MS);
-    return base + random(10, 60);
-}
-
-// =============================================================================
-//  SECTION 9 — INTERRUPT-DRIVEN RX QUEUE
-// =============================================================================
-
-#define RX_QUEUE_SIZE 4
-
-struct RawPacket {
-    uint8_t  dest;
-    uint8_t  src;
-    char     buf[256];
-    uint16_t len;
-    int      rssi;
-    bool     used;
+struct Neighbor {
+    bool used;
+    uint8_t id;
+    uint8_t cost;
+    int rssi;
+    uint32_t lastSeen;
 };
+Neighbor neighbors[NEIGHBOR_COUNT] = {};
 
-volatile RawPacket rxQueue[RX_QUEUE_SIZE];
-volatile uint8_t   rxHead = 0;
-volatile uint8_t   rxTail = 0;
+struct TxItem {
+    uint8_t dest;
+    uint16_t len;
+    uint32_t packetId;
+    bool reliable;
+    char payload[256];
+};
+TxItem txQueue[TX_QUEUE_COUNT] = {};
+uint8_t txHead = 0, txTail = 0, txCount = 0;
+TxItem pendingTx = {};
+bool pendingActive = false;
+uint8_t pendingRetries = 0;
+uint32_t pendingSentAt = 0;
 
-void onReceivePacket(int packetSize) {
-    if (packetSize < 2) return;
+struct SeenItem { uint32_t id; uint32_t at; bool used; };
+SeenItem seen[SEEN_COUNT] = {};
+uint8_t seenCursor = 0;
 
-    uint8_t next = (rxHead + 1) % RX_QUEUE_SIZE;
-    if (next == rxTail) return;
+uint8_t primaryParent = 0;
+uint8_t backupParent = 0;
+uint8_t routeCost = 255;
+uint8_t rankCeiling = 255; // last valid rank; never relax upward (loop prevention)
+uint32_t routeSeq = 0;
+uint32_t nodeBootId = 0;
+uint32_t neighborAdvSeq[256] = {};
+uint32_t neighborBootId[256] = {};
+uint32_t lastRouteAdv = 0;
+uint32_t nextRouteAdvAt = 0;
+uint32_t lastParentChange = 0;
+uint32_t packetCounter = 1;
 
-    volatile RawPacket& slot = rxQueue[rxHead];
-    slot.dest = LoRa.read();
-    slot.src  = LoRa.read();
+// Persistent valve state and transaction journal.
+Preferences meshPrefs;
+uint32_t lastTxnId = 0;
+uint32_t recentTxnIds[8] = {};
+uint8_t recentTxnIndex = 0;
+bool txnActive = false;
+String lastTxnStatus = "";
 
-    int bodyLen = packetSize - 2;
-    if (bodyLen > (int)(sizeof(slot.buf) - 1)) bodyLen = sizeof(slot.buf) - 1;
-    int i = 0;
-    while (i < bodyLen && LoRa.available()) {
-        slot.buf[i] = (char)LoRa.read();
-        i++;
-    }
-    slot.buf[i] = '\0';
-    slot.len  = i;
-    slot.rssi = LoRa.packetRssi();
-    slot.used = true;
+// Non-blocking valve operation state machine.
+enum ValvePhase : uint8_t { VP_IDLE, VP_SAFE, VP_PULSE, VP_TAIL };
+struct ValveOperation {
+    ValvePhase phase = VP_IDLE;
+    uint8_t inPos = 0, inNeg = 0;
+    bool opening = false;
+    char valve = 'A';
+    uint32_t msgId = 0;
+    uint32_t phaseAt = 0;
+    uint8_t returnPath[MAX_HOPS + 1] = {};
+    uint8_t returnLen = 0;
+    String fid;
+    String bid;
+};
+ValveOperation valveOp;
 
-    rxHead = next;
-}
-
-// =============================================================================
-//  SECTION 10 — LOW-LEVEL SEND
-// =============================================================================
-
-void sendRaw(const String& json) {
-    if (json.length() > LORA_MAX_BODY) {
-        Serial.printf("❌ TX refused — body %u bytes > %d (would be truncated)\n",
-                      json.length(), LORA_MAX_BODY);
-        return;
-    }
-    if (!canTransmit()) {
-        Serial.println("⚠️ TX skipped — duty cycle guard");
-        return;
-    }
-    LoRa.beginPacket();
-    LoRa.write(BROADCAST);
-    LoRa.write(MY_VID);
-    LoRa.print(json);
-    LoRa.endPacket();
-    recordTx();
-    LoRa.receive();
-}
-
-void relayEnvelope(StaticJsonDocument<600>& doc, int hop, int rssi, const char* why) {
-    if (hop <= 0) {
-        Serial.printf("⏭ %s — hop exhausted, not relaying\n", why);
-        return;
-    }
-    doc["hop"] = hop - 1;
-    doc["via"] = MY_DID;
-    String out;
-    serializeJson(doc, out);
-
-    int d = rssiForwardDelay(rssi);
-    delay(d);
-    sendRaw(out);
-    Serial.printf("🔁 Relayed [%s] hop %d→%d | delay %dms\n", why, hop, hop - 1, d);
-}
-
-// =============================================================================
-//  SECTION 11 — ACK / OTA_ACK SENDERS
-// =============================================================================
-
-// 16-bit, never 0 (0 means "no msgId" and is dropped by every node).
-uint16_t newShortId() {
-    uint16_t v;
-    do { v = (uint16_t)(esp_random() & 0xFFFF); } while (v == 0);
+String nodeName() { return String("DId") + String(MY_VID); }
+uint32_t newPacketId() {
+    uint32_t v = esp_random();
+    if (!v) v = ++packetCounter;
     return v;
 }
 
-void sendAck(const String& status, const char* fid, const char* bid,
-            uint32_t replyToMsgId) {
-    StaticJsonDocument<384> ack;
-    ack["type"]    = "ack";
-    ack["UId"]     = MY_UID;
-    ack["VId"]     = MY_VID;
-    ack["msgId"]   = newShortId();
-    ack["replyTo"] = replyToMsgId;
-    ack["hop"]     = DEFAULT_HOP_COUNT;
-    ack["FId"]     = fid;
-    ack["BId"]     = bid;
-    ack["from"]    = MY_DID;
-    ack["status"]  = status;
-
-    // Battery — fresh sample so V reflects post-pulse state.
-    updateBattery();
-    ack["bat"] = batteryPct();
-    if (inaOk) {
-        ack["ib"] = (int)lroundf(-ibFiltered_mA);   // reported: + charging, - discharging
-        ack["cs"] = (int)chargeState();             // 0 dis, 1 chg, 2 full, 3 idle
-        ack["bv"] = serialized(String(lastBatteryV, 2));
-    }
-
-    String out;
-    serializeJson(ack, out);
-
-    // Keep room for a relay's "via" field. "bv" is optional — drop it first.
-    if (out.length() > LORA_MAX_BODY - RELAY_HEADROOM && ack.containsKey("bv")) {
-        ack.remove("bv");
-        out = "";
-        serializeJson(ack, out);
-    }
-    if (out.length() > LORA_MAX_BODY - RELAY_HEADROOM) {
-        Serial.printf("⚠️ ACK is %u bytes — may not survive relaying\n", out.length());
-    }
-
-    Serial.printf("⏳ ACK pre-delay %dms...\n", ACK_PRE_DELAY_MS);
-    delay(ACK_PRE_DELAY_MS);
-    for (int i = 0; i < ACK_REPEATS; i++) sendRaw(out);
-    Serial.printf("📡 ACK sent (%u B): %s\n", out.length(), out.c_str());
+bool seenBefore(uint32_t id) {
+    uint32_t now = millis();
+    for (auto &s : seen) if (s.used && s.id == id && now - s.at < 60000UL) return true;
+    return false;
+}
+void markSeen(uint32_t id) {
+    seen[seenCursor] = {id, millis(), true};
+    seenCursor = (seenCursor + 1) % SEEN_COUNT;
 }
 
-void sendOtaAck(bool ok, const char* fid, const char* bid,
-               uint32_t replyToMsgId, const char* detail) {
-    StaticJsonDocument<300> ack;
-    ack["type"]    = "ota_ack";
-    ack["UId"]     = MY_UID;
-    ack["VId"]     = MY_VID;
-    ack["msgId"]   = newShortId();
-    ack["replyTo"] = replyToMsgId;
-    ack["hop"]     = DEFAULT_HOP_COUNT;
-    ack["FId"]     = fid;
-    ack["BId"]     = bid;
-    ack["from"]    = MY_DID;
-    ack["node"]    = "Solenoid valve";
-    ack["status"]  = ok ? "ok" : "fail";
-    if (detail && strlen(detail)) ack["detail"] = detail;
+void radioSend(uint8_t dest, const char *payload, size_t len) {
+    if (len > 253) { Serial.println("[MESH] TX payload too large"); return; }
+    LoRa.idle();
+    LoRa.beginPacket();
+    LoRa.write(dest);
+    LoRa.write((uint8_t)MY_VID);
+    LoRa.write((const uint8_t*)payload, len);
+    int ok = LoRa.endPacket();
+    LoRa.receive();
+    if (!ok) Serial.println("[MESH] LoRa TX failed");
+}
+void radioSend(uint8_t dest, const String &payload) { radioSend(dest, payload.c_str(), payload.length()); }
 
-    String out;
-    serializeJson(ack, out);
-    delay(ACK_PRE_DELAY_MS);
-    for (int i = 0; i < ACK_REPEATS; i++) sendRaw(out);
-    Serial.printf("📡 OTA-ACK sent: %s\n", out.c_str());
+bool queueTx(uint8_t dest, const String &payload, uint32_t packetId, bool reliable=true) {
+    if (payload.length() > 253 || txCount >= TX_QUEUE_COUNT) return false;
+    TxItem &q = txQueue[txHead];
+    q.dest = dest; q.len = payload.length(); q.packetId = packetId; q.reliable = reliable;
+    memcpy(q.payload, payload.c_str(), q.len);
+    q.payload[q.len] = 0;
+    txHead = (txHead + 1) % TX_QUEUE_COUNT;
+    txCount++;
+    return true;
 }
 
-// =============================================================================
-//  SECTION 12 — VALVE DRIVERS  (TB6612FNG, PWM + STBY hardwired HIGH)
-//  The pulse is metered: INA219 switched to fast mode and sampled every
-//  PULSE_SAMPLE_MS, including a short tail while the boost recovers.
-// =============================================================================
+void sendLinkAck(uint8_t dest, uint32_t packetId) {
+    StaticJsonDocument<96> d;
+    d["type"] = "link_ack"; d["UId"] = MY_UID; d["ackTo"] = packetId;
+    String out; serializeJson(d, out);
+    // Never let a blocking LoRa TX extend the latching-valve pulse.
+    if (valveOp.phase==VP_PULSE) { queueTx(dest,out,0,false); return; }
+    radioSend(dest, out);
+    if (pendingActive) pendingSentAt = millis();
+}
 
-void actuateValve(uint8_t inPos, uint8_t inNeg,
-                  bool energizePositive, const char* label, const char* action,
-                  const char* fid, const char* bid, uint32_t msgId) {
-    digitalWrite(inPos, LOW);
-    digitalWrite(inNeg, LOW);
-    delay(SAFE_MS);
-
-    Serial.printf("%s Valve %s\n", energizePositive ? "🔓 Opening" : "🔒 Closing", label);
-
-    updateBattery();          // close the idle interval
-    inaUseFast();
-    updateBattery();          // fresh fast-mode baseline
-    shuntClipped = false;
-
-    digitalWrite(inPos, energizePositive ? HIGH : LOW);
-    digitalWrite(inNeg, energizePositive ? LOW  : HIGH);
-
-    float peak_mA = 0.0f;
-    unsigned long t0 = millis();
-    unsigned long lastS = t0;
-    while (millis() - t0 < PULSE_MS) {
-        if (inaOk && (millis() - lastS) >= PULSE_SAMPLE_MS) {
-            lastS = millis();
-            updateBattery();
-            if (lastCurrent_mA > peak_mA) peak_mA = lastCurrent_mA;
+void serviceTx() {
+    if (valveOp.phase==VP_PULSE) return; // preserve the calibrated pulse cutoff
+    uint32_t now = millis();
+    if (pendingActive && now - pendingSentAt >= LINK_ACK_MS) {
+        if (pendingRetries < LINK_RETRIES) {
+            pendingRetries++;
+            radioSend(pendingTx.dest, pendingTx.payload, pendingTx.len);
+            pendingSentAt = now;
+            Serial.printf("[MESH] Hop retry %u/%u to %u\n", pendingRetries, LINK_RETRIES, pendingTx.dest);
+        } else {
+            Serial.printf("[MESH] Hop delivery failed to %u, packet %lu\n", pendingTx.dest, (unsigned long)pendingTx.packetId);
+            pendingActive = false;
         }
-        delay(1);
     }
-
-    digitalWrite(inPos, LOW);
-    digitalWrite(inNeg, LOW);   // both LOW = TB6612 stop (outputs OFF)
-
-    // Tail: boost output caps recharge after the coil switches off.
-    t0 = millis();
-    while (millis() - t0 < POST_PULSE_MS) {
-        if (inaOk && (millis() - lastS) >= PULSE_SAMPLE_MS) {
-            lastS = millis();
-            updateBattery();
+    if (!pendingActive && txCount) {
+        pendingTx = txQueue[txTail];
+        txTail = (txTail + 1) % TX_QUEUE_COUNT;
+        txCount--;
+        radioSend(pendingTx.dest, pendingTx.payload, pendingTx.len);
+        if (pendingTx.reliable) {
+            pendingActive = true;
+            pendingRetries = 0;
+            pendingSentAt = millis();
         }
-        delay(1);
     }
-    updateBattery();
-    inaUseSlow();
+}
 
-    if (inaOk) {
-        Serial.printf("⚡ Pulse peak %.0f mA | SoC %d%%\n", peak_mA, g_disp);
-        if (shuntClipped)
-            Serial.println("⚠️ Pulse current exceeded the INA219 range (±320 mV) — "
-                           "use a smaller shunt or this pulse is under-counted");
+int findNeighbor(uint8_t id) {
+    for (int i=0;i<NEIGHBOR_COUNT;i++) if (neighbors[i].used && neighbors[i].id==id) return i;
+    return -1;
+}
+void updateNeighbor(uint8_t id, uint8_t cost, int rssi) {
+    int ix = findNeighbor(id);
+    if (ix < 0) {
+        for (int i=0;i<NEIGHBOR_COUNT;i++) if (!neighbors[i].used) { ix=i; break; }
     }
-
-    updateState(String(label), action);
-    String status = "Valve " + String(label) + (energizePositive ? " Opened" : " Closed");
-    sendAck(status, fid, bid, msgId);
-}
-
-void openValveA(const char* fid, const char* bid, uint32_t msgId) {
-    actuateValve(AIN1, AIN2, true, "A", "open", fid, bid, msgId);
-}
-void closeValveA(const char* fid, const char* bid, uint32_t msgId) {
-    actuateValve(AIN1, AIN2, false, "A", "close", fid, bid, msgId);
-}
-void openValveB(const char* fid, const char* bid, uint32_t msgId) {
-    actuateValve(BIN1, BIN2, true, "B", "open", fid, bid, msgId);
-}
-void closeValveB(const char* fid, const char* bid, uint32_t msgId) {
-    actuateValve(BIN1, BIN2, false, "B", "close", fid, bid, msgId);
-}
-
-// =============================================================================
-//  SECTION 13 — OTA  (self-flash, blocking — acceptable, no other duty here)
-// =============================================================================
-
-void runSelfOta(const char* url, const char* ssid, const char* pass,
-                const char* fid, const char* bid, uint32_t msgId) {
-    if (!strlen(url)) {
-        sendOtaAck(false, fid, bid, msgId, "missing url");
-        return;
+    if (ix < 0) {
+        ix=0;
+        for (int i=1;i<NEIGHBOR_COUNT;i++) if (neighbors[i].lastSeen < neighbors[ix].lastSeen) ix=i;
     }
+    neighbors[ix] = {true,id,cost,rssi,millis()};
+}
 
-    // OTA reboots on success — persist the gauge so the count isn't lost.
-    updateBattery();
-    saveBattery();
-
-    bool useWifi = strlen(ssid) > 0;
-    if (useWifi) {
-        Serial.printf("📶 OTA: joining WiFi '%s'...\n", ssid);
-        WiFi.mode(WIFI_STA);
-        WiFi.begin(ssid, pass);
-        uint32_t deadline = millis() + 20000UL;
-        while (WiFi.status() != WL_CONNECTED && millis() < deadline) delay(500);
-        if (WiFi.status() != WL_CONNECTED) {
-            Serial.println("❌ OTA: WiFi join failed");
-            sendOtaAck(false, fid, bid, msgId, "wifi join failed");
-            WiFi.mode(WIFI_OFF);
-            return;
+void chooseParent() {
+    uint32_t now = millis();
+    int pIx=findNeighbor(primaryParent);
+    bool oldAlive=(pIx>=0 && now-neighbors[pIx].lastSeen<=NEIGHBOR_TTL_MS &&
+                   neighbors[pIx].cost<rankCeiling);
+    int best=-1, second=-1;
+    uint16_t bestScore=65535, secondScore=65535;
+    for (int i=0;i<NEIGHBOR_COUNT;i++) {
+        Neighbor &n=neighbors[i];
+        if (!n.used || now-n.lastSeen>NEIGHBOR_TTL_MS || n.cost>=MAX_HOPS) continue;
+        if (n.id==MY_VID || n.cost>=rankCeiling) continue; // neighbour must have strictly lower rank
+        uint8_t candidateCost=n.cost+1;
+        int rssiPenalty=constrain((-n.rssi-45),0,70);
+        uint16_t score=(uint16_t)candidateCost*100U+(uint16_t)rssiPenalty;
+        if (score<bestScore) { second=best; secondScore=bestScore; best=i; bestScore=score; }
+        else if (score<secondScore) { second=i; secondScore=score; }
+    }
+    if (best>=0) {
+        uint8_t newParent=neighbors[best].id;
+        uint8_t newCost=neighbors[best].cost+1;
+        if (newParent!=primaryParent || newCost!=routeCost) {
+            primaryParent=newParent; routeCost=newCost; rankCeiling=min(rankCeiling,newCost); lastParentChange=now;
+            Serial.printf("[ROUTE] Primary parent=%u cost=%u RSSI=%d\n",primaryParent,routeCost,neighbors[best].rssi);
+            nextRouteAdvAt=millis()+random(100,500);
         }
-        Serial.printf("✅ WiFi joined, IP: %s\n", WiFi.localIP().toString().c_str());
+        backupParent=(second>=0)?neighbors[second].id:0;
+    } else if (!oldAlive) {
+        primaryParent=0; backupParent=0; routeCost=255;
+        Serial.println("[ROUTE] No reachable parent currently");
+        nextRouteAdvAt=millis()+random(100,500);
+    } else if (second>=0) backupParent=neighbors[second].id;
+    else backupParent=0;
+}
+
+void sendRouteAdvertisement() {
+    StaticJsonDocument<160> d;
+    d["type"]="route_adv"; d["UId"]=MY_UID;
+    d["originId"]=MY_VID; d["parentId"]=primaryParent;
+    d["backupId"]=backupParent; d["cost"]=routeCost;
+    d["bootId"]=nodeBootId; d["seq"]=++routeSeq; d["ttl"]=ROUTE_TTL; d["msgId"]=newPacketId();
+    String out; serializeJson(d,out);
+    radioSend(BROADCAST_ID,out);
+    Serial.printf("[ROUTE] Advertised node=%u parent=%u backup=%u cost=%u\n",MY_VID,primaryParent,backupParent,routeCost);
+    lastRouteAdv=millis();
+    nextRouteAdvAt=millis()+ROUTE_ADV_MS+(uint32_t)random(0,3000);
+}
+
+void forwardRouteAdvertisement(JsonDocument &doc, uint8_t src) {
+    uint8_t origin=doc["originId"]|0;
+    if (origin==MY_VID) return;
+    uint8_t ttl=doc["ttl"]|0;
+    uint32_t id=doc["msgId"]|0;
+    if (!ttl || !primaryParent || src==primaryParent || !id) return;
+    if (seenBefore(id)) return;
+    markSeen(id);
+    doc["ttl"]=(uint8_t)(ttl-1);
+    String out; serializeJson(doc,out);
+    queueTx(primaryParent,out,id,true);
+}
+
+void buildReturnPath(JsonArrayConst path, uint8_t pathLen, uint8_t *out, uint8_t &outLen) {
+    outLen=0;
+    for (int i=(int)pathLen-2;i>=0 && outLen<MAX_HOPS;i--) out[outLen++]=path[i].as<uint8_t>();
+    if (outLen<MAX_HOPS+1) out[outLen++]=GATEWAY_ID;
+}
+
+void sendCommandResult(uint32_t replyTo, const String &status, const String &fid,
+                       const String &bid, const uint8_t *returnPath, uint8_t returnLen,
+                       bool ota=false, const String &detail="") {
+    StaticJsonDocument<512> d;
+    d["type"]=ota?"ota_ack":"ack"; d["UId"]=MY_UID; d["VId"]=MY_VID;
+    d["msgId"]=newPacketId(); d["replyTo"]=replyTo; d["hop"]=MAX_HOPS;
+    d["FId"]=fid; d["BId"]=bid; d["from"]=nodeName(); d["status"]=status;
+    if (ota) {
+        if (detail.length()) d["detail"] = detail;
     } else {
-        Serial.println("❌ OTA: no wifi_ssid supplied — this node has no other network path");
-        sendOtaAck(false, fid, bid, msgId, "no network path (node has no LTE)");
-        return;
+        updateBattery();
+        d["bat"]=batteryPct();
+        if (inaOk) { d["ib"]=(int)lroundf(-ibFiltered_mA); d["cs"]=(int)chargeState(); d["bv"]=serialized(String(lastBatteryV,2)); }
     }
-
-    WiFiClientSecure client;
-    client.setInsecure();
-    client.setTimeout(15000);
-    httpUpdate.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
-    httpUpdate.rebootOnUpdate(true);
-
-    const int MAX_ATTEMPTS = 3;
-    t_httpUpdate_return result = HTTP_UPDATE_FAILED;
-    for (int attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
-        Serial.printf("OTA attempt %d/%d...\n", attempt, MAX_ATTEMPTS);
-        result = httpUpdate.update(client, url);
-        if (result == HTTP_UPDATE_OK) break;
-        Serial.printf("  failed: %d %s\n", httpUpdate.getLastError(),
-                      httpUpdate.getLastErrorString().c_str());
-        if (attempt < MAX_ATTEMPTS) delay(3000);
-    }
-
-    switch (result) {
-        case HTTP_UPDATE_FAILED:
-            sendOtaAck(false, fid, bid, msgId, httpUpdate.getLastErrorString().c_str());
-            break;
-        case HTTP_UPDATE_NO_UPDATES:
-            sendOtaAck(false, fid, bid, msgId, "no update at url");
-            break;
-        case HTTP_UPDATE_OK:
-            break;
-    }
-    WiFi.mode(WIFI_OFF);
+    JsonArray p=d.createNestedArray("path");
+    for (uint8_t i=0;i<returnLen;i++) p.add(returnPath[i]);
+    d["pathIndex"]=0;
+    String out; serializeJson(d,out);
+    if (out.length()>253 && d.containsKey("bv")) { d.remove("bv"); out=""; serializeJson(d,out); }
+    if (out.length()>253 && d.containsKey("ib")) { d.remove("ib"); d.remove("cs"); out=""; serializeJson(d,out); }
+    if (out.length()>253) { Serial.println("[MESH] Result exceeds LoRa payload; not sent"); return; }
+    if (!returnLen) { Serial.println("[MESH] Missing return path; result not sent"); return; }
+    queueTx(returnPath[0],out,d["msgId"].as<uint32_t>(),true);
 }
 
-// =============================================================================
-//  SECTION 14 — PACKET PROCESSING  (called from loop(), not the ISR)
-// =============================================================================
-
-void processPacket(uint8_t dest, uint8_t src, const char* buf, uint16_t len, int rssi) {
-    if (dest != BROADCAST) return;
-
-    StaticJsonDocument<600> doc;
-    if (deserializeJson(doc, buf, len) != DeserializationError::Ok) {
-        Serial.println("⚠️ JSON parse error");
-        return;
-    }
-
-    const char* type = doc["type"] | "";
-    const char* uid  = doc["UId"]  | "";
-    uint32_t msgId    = doc["msgId"] | 0;
-    int      hop      = doc["hop"]   | 0;
-
-    if (strcmp(uid, MY_UID) != 0) return;
-    if (msgId == 0) return;
-
-    Serial.printf("\n📥 [%s] from 0x%02X RSSI:%d msgId:%lu hop:%d\n",
-                  type, src, rssi, (unsigned long)msgId, hop);
-
-    if (strcmp(type, "ack") == 0 || strcmp(type, "ota_ack") == 0) {
-        const char* from = doc["from"] | "";
-        if (strcmp(from, MY_DID) == 0) return;
-        if (alreadySeen(msgId)) return;
-        markSeen(msgId);
-        relayEnvelope(doc, hop, rssi, type);
-        return;
-    }
-
-    if (strcmp(type, "command_broadcast") != 0 && strcmp(type, "ota") != 0) {
-        Serial.printf("⏭ Unknown type: %s\n", type);
-        return;
-    }
-
-    if (alreadySeen(msgId)) { Serial.println("⏭ Duplicate msgId"); return; }
-    markSeen(msgId);
-
-    if (!doc.containsKey("VId")) { Serial.println("⏭ Missing VId — rejecting"); return; }
-    int vId = doc["VId"];
-
-    if (vId != MY_VID) {
-        relayEnvelope(doc, hop, rssi, type);
-        return;
-    }
-
-    bool isOta = (strcmp(type, "ota") == 0);
-
-    if (isOta) {
-        const char* fid4 = doc["FId4"] | "";
-        const char* bid4 = doc["BId4"] | "";
-        if (strlen(fid4) && myFid4 != fid4) {
-            Serial.println("⏭ FId mismatch (OTA, last-4) — rejecting");
-            sendOtaAck(false, MY_FID, MY_BID, msgId, "FId mismatch — wrong farm");
-            return;
-        }
-        if (strlen(bid4) && myBid4 != bid4) {
-            Serial.println("⏭ BId mismatch (OTA, last-4) — rejecting");
-            sendOtaAck(false, MY_FID, MY_BID, msgId, "BId mismatch — wrong block");
-            return;
-        }
-    } else {
-        const char* fid = doc["FId"] | "";
-        const char* bid = doc["BId"] | "";
-        if (strlen(fid) && strcmp(fid, MY_FID) != 0) {
-            Serial.println("⏭ FId mismatch — rejecting");
-            sendAck("rejected — FId mismatch", MY_FID, MY_BID, msgId);
-            return;
-        }
-        if (strlen(bid) && strcmp(bid, MY_BID) != 0) {
-            Serial.println("⏭ BId mismatch — rejecting");
-            sendAck("rejected — BId mismatch", MY_FID, MY_BID, msgId);
-            return;
-        }
-    }
-    const char* fid = MY_FID;
-    const char* bid = MY_BID;
-
-    if (isOta) {
-        if (msgId == lastExecutedOtaMsgId) {
-            Serial.println("⏭ OTA already actioned for this msgId — ack only");
-            sendOtaAck(true, fid, bid, msgId, "duplicate — already handled");
-            return;
-        }
-        lastExecutedOtaMsgId = msgId;
-
-        const char* url  = doc["url"]  | "";
-        const char* ssid = doc["wifi"] | "";
-        const char* pass = doc["pass"] | "";
-        Serial.printf("🎯 OTA for me — url:%s\n", url);
-        runSelfOta(url, ssid, pass, fid, bid, msgId);
-        return;
-    }
-
-    if (msgId == lastExecutedCmdMsgId) {
-        Serial.println("⏭ Command already executed for this msgId — ack only, no re-actuation");
-        sendAck("duplicate — already actioned", fid, bid, msgId);
-        return;
-    }
-
-    if (!doc.containsKey("valve")) { Serial.println("⏭ No valve key"); return; }
-    String valve = doc["valve"]   | "";
-    String cmd   = doc["command"] | "";
-    valve.toUpperCase();
-    cmd.toLowerCase();
-
-    Serial.printf("🎯 Valve:%s Command:%s\n", valve.c_str(), cmd.c_str());
-
-    if (isRedundant(valve, cmd)) {
-        lastExecutedCmdMsgId = msgId;
-        String status = "Valve " + valve + (cmd == "open" ? " already open" : " already closed");
-        sendAck(status, fid, bid, msgId);
-        return;
-    }
-
-    lastExecutedCmdMsgId = msgId;
-    if (valve == "A") {
-        if      (cmd == "open")  openValveA(fid, bid, msgId);
-        else if (cmd == "close") closeValveA(fid, bid, msgId);
-        else Serial.printf("⚠️ Unknown command: %s\n", cmd.c_str());
-    } else if (valve == "B") {
-        if      (cmd == "open")  openValveB(fid, bid, msgId);
-        else if (cmd == "close") closeValveB(fid, bid, msgId);
-        else Serial.printf("⚠️ Unknown command: %s\n", cmd.c_str());
-    } else {
-        Serial.printf("⚠️ Unknown valve: %s\n", valve.c_str());
-    }
+// Existing TB6612 valve-state persistence, retained from node v4.5.
+void loadValveState() {
+    Preferences p;
+    p.begin("valve-state", true);
+    valveStateA=(ValveState)p.getInt("A",VS_UNKNOWN);
+    valveStateB=(ValveState)p.getInt("B",VS_UNKNOWN);
+    p.end();
+    Serial.printf("[STATE] Loaded A:%d B:%d (last commanded state; no position feedback)\n",valveStateA,valveStateB);
 }
-
-// =============================================================================
-//  SECTION 15 — SAFE STARTUP  (all direction pins LOW before anything else)
-// =============================================================================
-
+void saveValveState(const String &valve, ValveState state) {
+    Preferences p; p.begin("valve-state",false); p.putInt(valve.c_str(),(int)state); p.end();
+}
+bool isRedundant(const String &valve, const String &cmd) {
+    ValveState cur=(valve=="A")?valveStateA:valveStateB;
+    if (cur==VS_UNKNOWN) return false;
+    return (cmd=="open" && cur==VS_OPEN) || (cmd=="close" && cur==VS_CLOSED);
+}
+void updateState(const String &valve, const String &cmd) {
+    ValveState next=(cmd=="open")?VS_OPEN:VS_CLOSED;
+    if (valve=="A") valveStateA=next; else valveStateB=next;
+    saveValveState(valve,next);
+}
 void safeStartupPins() {
-    pinMode(AIN1, OUTPUT); pinMode(AIN2, OUTPUT);
-    pinMode(BIN1, OUTPUT); pinMode(BIN2, OUTPUT);
-
-    digitalWrite(AIN1, LOW); digitalWrite(AIN2, LOW);
-    digitalWrite(BIN1, LOW); digitalWrite(BIN2, LOW);
-
-    Serial.println("🔒 Safe startup — all TB6612 direction pins LOW (PWMA/PWMB/STBY hardwired HIGH)");
+    pinMode(AIN1,OUTPUT); pinMode(AIN2,OUTPUT);
+    pinMode(BIN1,OUTPUT); pinMode(BIN2,OUTPUT);
+    digitalWrite(AIN1,LOW); digitalWrite(AIN2,LOW);
+    digitalWrite(BIN1,LOW); digitalWrite(BIN2,LOW);
 }
 
-// =============================================================================
-//  SECTION 16 — SETUP
-// =============================================================================
+bool recentTxnSeen(uint32_t msgId) {
+    for (uint8_t i=0;i<8;i++) if (recentTxnIds[i]==msgId && msgId!=0) return true;
+    return false;
+}
+void persistTxn(uint32_t msgId, bool active, const String &status) {
+    bool isNew=!recentTxnSeen(msgId);
+    if (isNew && msgId) {
+        recentTxnIds[recentTxnIndex]=msgId;
+        recentTxnIndex=(recentTxnIndex+1)%8;
+    }
+    meshPrefs.begin("mesh-txn",false);
+    meshPrefs.putUInt("lastId",msgId);
+    meshPrefs.putBool("active",active);
+    meshPrefs.putString("status",status);
+    meshPrefs.putUChar("ri",recentTxnIndex);
+    for (uint8_t i=0;i<8;i++) { char key[4]; snprintf(key,sizeof(key),"r%u",i); meshPrefs.putUInt(key,recentTxnIds[i]); }
+    meshPrefs.end();
+    lastTxnId=msgId; txnActive=active; lastTxnStatus=status;
+}
+
+void startValveOperation(char valve, const String &cmd, uint32_t msgId,
+                         const String &fid, const String &bid,
+                         const uint8_t *returnPath, uint8_t returnLen) {
+    if (valveOp.phase!=VP_IDLE) return;
+    if (valve=='A') { valveOp.inPos=AIN1; valveOp.inNeg=AIN2; }
+    else            { valveOp.inPos=BIN1; valveOp.inNeg=BIN2; }
+    valveOp.valve=valve; valveOp.opening=(cmd=="open"); valveOp.msgId=msgId;
+    valveOp.fid=fid; valveOp.bid=bid; valveOp.returnLen=returnLen;
+    memcpy(valveOp.returnPath,returnPath,returnLen);
+    digitalWrite(valveOp.inPos,LOW); digitalWrite(valveOp.inNeg,LOW);
+    persistTxn(msgId,true,"IN_PROGRESS");
+    valveOp.phase=VP_SAFE; valveOp.phaseAt=millis();
+    updateBattery(); inaUseFast();
+    Serial.printf("[VALVE] V%u %c %s — starting pulse\n",MY_VID,valve,valveOp.opening?"OPEN":"CLOSE");
+}
+
+void serviceValveOperation() {
+    if (valveOp.phase==VP_IDLE) return;
+    uint32_t now=millis();
+    if (valveOp.phase==VP_SAFE && now-valveOp.phaseAt>=SAFE_MS) {
+        digitalWrite(valveOp.inPos,valveOp.opening?HIGH:LOW);
+        digitalWrite(valveOp.inNeg,valveOp.opening?LOW:HIGH);
+        valveOp.phase=VP_PULSE; valveOp.phaseAt=now;
+    } else if (valveOp.phase==VP_PULSE && now-valveOp.phaseAt>=PULSE_MS) {
+        digitalWrite(valveOp.inPos,LOW); digitalWrite(valveOp.inNeg,LOW);
+        valveOp.phase=VP_TAIL; valveOp.phaseAt=now;
+    } else if (valveOp.phase==VP_TAIL && now-valveOp.phaseAt>=PULSE_TAIL_MS) {
+        updateBattery(); inaUseSlow();
+        String action=valveOp.opening?"open":"close";
+        updateState(String(valveOp.valve),action);
+        String status=String("Valve ")+valveOp.valve+(valveOp.opening?" OPEN_PULSE_COMPLETED":" CLOSE_PULSE_COMPLETED");
+        persistTxn(valveOp.msgId,false,status);
+        sendCommandResult(valveOp.msgId,status,valveOp.fid,valveOp.bid,valveOp.returnPath,valveOp.returnLen,false);
+        Serial.printf("[VALVE] V%u %c pulse completed; physical position is not sensed\n",MY_VID,valveOp.valve);
+        valveOp.phase=VP_IDLE;
+    }
+}
+
+void handleRoutedPacket(uint8_t dest, uint8_t src, char *buf, uint16_t len, int rssi) {
+    StaticJsonDocument<600> d;
+    if (deserializeJson(d,buf,len)!=DeserializationError::Ok) return;
+    const char *type=d["type"]|"";
+    if (strcmp(d["UId"]|"",MY_UID)!=0) return;
+
+    uint32_t packetId=d["msgId"]|0;
+    if (dest==MY_VID && strcmp(type,"link_ack")!=0 && packetId) sendLinkAck(src,packetId);
+
+    if (strcmp(type,"link_ack")==0) {
+        uint32_t ackTo=d["ackTo"]|0;
+        if (pendingActive && pendingTx.packetId==ackTo) { pendingActive=false; pendingRetries=0; }
+        return;
+    }
+
+    if (strcmp(type,"beacon")==0) {
+        updateNeighbor(GATEWAY_ID,0,rssi);
+        chooseParent();
+        return;
+    }
+
+    if (strcmp(type,"route_adv")==0) {
+        uint8_t origin=d["originId"]|0;
+        uint8_t p=d["parentId"]|0;
+        uint8_t cost=d["cost"]|255;
+        if (dest==BROADCAST_ID && src==origin && origin!=MY_VID && cost<255) {
+            uint32_t seq=d["seq"]|0;
+            uint32_t boot=d["bootId"]|0;
+            if (seq && (neighborBootId[origin]!=boot || !neighborAdvSeq[origin] ||
+                        (int32_t)(seq-neighborAdvSeq[origin])>0)) {
+                neighborBootId[origin]=boot;
+                neighborAdvSeq[origin]=seq;
+                updateNeighbor(origin,cost,rssi);
+            }
+        }
+        chooseParent();
+        forwardRouteAdvertisement(d,src);
+        return;
+    }
+
+    if (strcmp(type,"ack")==0 || strcmp(type,"ota_ack")==0) {
+        JsonArrayConst path=d["path"].as<JsonArrayConst>();
+        uint8_t pathLen=path.size();
+        uint8_t idx=d["pathIndex"]|0;
+        if (idx>=pathLen || path[idx].as<uint8_t>()!=MY_VID) return;
+        if (idx+1<pathLen) {
+            d["pathIndex"]=(uint8_t)(idx+1);
+            String out; serializeJson(d,out);
+            queueTx(path[idx+1].as<uint8_t>(),out,packetId,true);
+        }
+        return;
+    }
+
+    if (strcmp(type,"command_broadcast")!=0 && strcmp(type,"ota")!=0) return;
+    int target=d["VId"]|-1;
+    JsonArrayConst path=d["path"].as<JsonArrayConst>();
+    uint8_t pathLen=path.size();
+    uint8_t idx=d["pathIndex"]|0;
+    if (target<1 || target>15 || pathLen==0 || pathLen>MAX_HOPS || idx>=pathLen || path[idx].as<uint8_t>()!=MY_VID) return;
+
+    if (idx+1<pathLen) {
+        d["pathIndex"]=(uint8_t)(idx+1);
+        String out; serializeJson(d,out);
+        uint8_t next=path[idx+1].as<uint8_t>();
+        if (!queueTx(next,out,packetId,true)) Serial.println("[MESH] Forward queue full");
+        return;
+    }
+
+    uint8_t returnPath[MAX_HOPS+1]; uint8_t returnLen=0;
+    buildReturnPath(path,pathLen,returnPath,returnLen);
+    String fid=d["FId"]|MY_FID, bid=d["BId"]|MY_BID;
+    if (strcmp(type,"ota")==0) {
+        // OTA is executed only by the addressed node after the routed packet
+        // reaches the final hop. The gateway supplies Wi-Fi credentials and
+        // the HTTPS firmware URL in the existing OTA/mode payload.
+        const char *ssid = d["wifi"] | "";
+        const char *pass = d["pass"] | "";
+        const char *url  = d["url"]  | "";
+        if (!strlen(ssid) || !strlen(url)) {
+            sendCommandResult(packetId,"fail",fid,bid,returnPath,returnLen,true,
+                              "missing WiFi SSID or firmware URL");
+            return;
+        }
+        if ((d.containsKey("FId") && fid != MY_FID) ||
+            (d.containsKey("BId") && bid != MY_BID)) {
+            sendCommandResult(packetId,"fail",MY_FID,MY_BID,returnPath,returnLen,true,
+                              "farm/block identity mismatch");
+            return;
+        }
+
+        Serial.printf("[OTA] V%u: starting WiFi OTA from %s\n",MY_VID,url);
+        WiFi.mode(WIFI_STA);
+        WiFi.begin(ssid,pass);
+        uint32_t wifiDeadline=millis()+25000UL;
+        while (WiFi.status()!=WL_CONNECTED && (int32_t)(millis()-wifiDeadline)<0) delay(250);
+        if (WiFi.status()!=WL_CONNECTED) {
+            WiFi.disconnect(true); WiFi.mode(WIFI_OFF);
+            sendCommandResult(packetId,"fail",MY_FID,MY_BID,returnPath,returnLen,true,
+                              "WiFi connection failed");
+            return;
+        }
+
+        WiFiClientSecure otaClient;
+        otaClient.setInsecure(); // Matches the existing v4.5 OTA trust model.
+        otaClient.setTimeout(20000);
+        httpUpdate.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
+        httpUpdate.rebootOnUpdate(false); // Send OTA ACK before rebooting.
+        t_httpUpdate_return otaResult=httpUpdate.update(otaClient,url);
+        if (otaResult==HTTP_UPDATE_OK) {
+            WiFi.disconnect(true); WiFi.mode(WIFI_OFF);
+            sendCommandResult(packetId,"ok",MY_FID,MY_BID,returnPath,returnLen,true,
+                              "firmware written; rebooting");
+            Serial.println("[OTA] Firmware written; ACK queued, rebooting in 1.5 s");
+            delay(1500);
+            ESP.restart();
+        }
+
+        String otaError = (otaResult==HTTP_UPDATE_NO_UPDATES)
+            ? String("no update available") : httpUpdate.getLastErrorString();
+        WiFi.disconnect(true); WiFi.mode(WIFI_OFF);
+        sendCommandResult(packetId,"fail",MY_FID,MY_BID,returnPath,returnLen,true,
+                          otaError.length()?otaError:String("HTTP update failed"));
+        Serial.printf("[OTA] Failed: %s\n",otaError.c_str());
+        return;
+    }
+
+    String valve=d["valve"]|""; valve.toUpperCase();
+    String cmd=d["command"]|""; cmd.toLowerCase();
+    if ((valve!="A" && valve!="B") || (cmd!="open" && cmd!="close")) {
+        sendCommandResult(packetId,"rejected — invalid valve or command",fid,bid,returnPath,returnLen,false);
+        return;
+    }
+    if (fid.length() && fid!=MY_FID) { sendCommandResult(packetId,"rejected — FId mismatch",MY_FID,MY_BID,returnPath,returnLen,false); return; }
+    if (bid.length() && bid!=MY_BID) { sendCommandResult(packetId,"rejected — BId mismatch",MY_FID,MY_BID,returnPath,returnLen,false); return; }
+
+    if (packetId==lastTxnId) {
+        if (!txnActive) sendCommandResult(packetId,lastTxnStatus,MY_FID,MY_BID,returnPath,returnLen,false);
+        return;
+    }
+    if (recentTxnSeen(packetId)) {
+        sendCommandResult(packetId,"duplicate — previously processed; no new pulse",MY_FID,MY_BID,returnPath,returnLen,false);
+        return;
+    }
+    if (valveOp.phase!=VP_IDLE) return;
+    if (isRedundant(valve,cmd)) {
+        persistTxn(packetId,false,String("Valve ")+valve+(cmd=="open"?" already open":" already closed"));
+        sendCommandResult(packetId,lastTxnStatus,MY_FID,MY_BID,returnPath,returnLen,false);
+        return;
+    }
+    startValveOperation(valve[0],cmd,packetId,MY_FID,MY_BID,returnPath,returnLen);
+}
 
 void setup() {
-    safeStartupPins();          // first — before Serial, before anything
+    safeStartupPins();
     Serial.begin(115200);
-
-    for (int i = 0; i < SEEN_CACHE_SIZE; i++) seenCache[i] = { 0, 0, false };
-    for (int i = 0; i < RX_QUEUE_SIZE; i++)   rxQueue[i].used = false;
+    delay(200);
+    Serial.printf("\n[BOOT] AgriInverse Mesh Node v1.0 | Node ID=%u\n",MY_VID);
     loadValveState();
-    randomSeed(esp_random());
-
-    Serial.println("\n🚀 Valve Node v4.5 (TB6612FNG + INA219 gauge, cell on VIN-) starting...");
-    Serial.printf("📛 VId:%d  DId:%s\n", MY_VID, MY_DID);
-
+    meshPrefs.begin("mesh-txn",true);
+    lastTxnId=meshPrefs.getUInt("lastId",0);
+    txnActive=meshPrefs.getBool("active",false);
+    lastTxnStatus=meshPrefs.getString("status","");
+    recentTxnIndex=meshPrefs.getUChar("ri",0)%8;
+    for (uint8_t i=0;i<8;i++) { char key[4]; snprintf(key,sizeof(key),"r%u",i); recentTxnIds[i]=meshPrefs.getUInt(key,0); }
+    meshPrefs.end();
+    if (txnActive) {
+        persistTxn(lastTxnId,false,"UNCERTAIN_AFTER_RESET");
+        Serial.println("[SAFETY] Previous pulse interrupted by reset; will not repeat automatically");
+    }
     initBattery();
-    lastRetryMs = millis();
-
-    LoRa.setPins(LORA_SS, LORA_RST, LORA_DIO0);
-    if (!LoRa.begin(LORA_FREQ)) { Serial.println("❌ LoRa init failed!"); while (true); }
-    LoRa.setSpreadingFactor(7);
-    LoRa.setSignalBandwidth(125E3);
-    LoRa.setCodingRate4(5);
-    LoRa.setSyncWord(0xAB);
-    LoRa.setPreambleLength(8);
-    LoRa.enableCrc();
-
-    LoRa.onReceive(onReceivePacket);
+    randomSeed(esp_random());
+    nodeBootId=esp_random(); if (!nodeBootId) nodeBootId=1;
+    nextRouteAdvAt=millis()+(uint32_t)random(1000,8000);
+    SPI.begin();
+    LoRa.setPins(LORA_SS,LORA_RST,LORA_DIO0);
+    if (!LoRa.begin(LORA_FREQ)) { Serial.println("[FATAL] SX1278 init failed"); while(true) delay(1000); }
+    LoRa.setSpreadingFactor(7); LoRa.setSignalBandwidth(125E3); LoRa.setCodingRate4(5);
+    LoRa.setSyncWord(0xAB); LoRa.setPreambleLength(8); LoRa.enableCrc(); LoRa.setTxPower(17);
     LoRa.receive();
-
-    Serial.println("✅ LoRa ready — SF7/BW125/CR5/0xAB — interrupt-driven RX active");
+    Serial.println("[MESH] Radio RX continuous; waiting for gateway beacon");
 }
 
-// =============================================================================
-//  SECTION 17 — MAIN LOOP
-// =============================================================================
-
 void loop() {
-    while (rxTail != rxHead) {
-        uint8_t dest, src;
-        char buf[256];
-        uint16_t len;
-        int rssi;
-
-        noInterrupts();
-        volatile RawPacket& slot = rxQueue[rxTail];
-        dest = slot.dest;
-        src  = slot.src;
-        len  = slot.len;
-        memcpy(buf, (const void*)slot.buf, len + 1);
-        rssi = slot.rssi;
-        slot.used = false;
-        rxTail = (rxTail + 1) % RX_QUEUE_SIZE;
-        interrupts();
-
-        processPacket(dest, src, buf, len, rssi);
+    int packetSize=LoRa.parsePacket();
+    if (packetSize>=2) {
+        uint8_t dest=LoRa.read(); uint8_t src=LoRa.read();
+        char buf[256]; uint16_t n=0;
+        while (LoRa.available() && n<sizeof(buf)-1) buf[n++]=(char)LoRa.read();
+        buf[n]=0; int rssi=LoRa.packetRssi();
+        if (dest==MY_VID || dest==BROADCAST_ID) handleRoutedPacket(dest,src,buf,n,rssi);
+        LoRa.receive();
     }
-
-    batteryService();   // 250 ms Coulomb counting, display %, health, save, print
-
-    delay(5);
+    chooseParent();
+    if (primaryParent && valveOp.phase!=VP_PULSE && !pendingActive && txCount==0 && (int32_t)(millis()-nextRouteAdvAt)>=0) sendRouteAdvertisement();
+    serviceValveOperation();
+    if (valveOp.phase==VP_PULSE && inaOk && millis()-lastBatSampleMs>=PULSE_SAMPLE_MS)
+        updateBattery(); // retain fast INA219 pulse sampling without blocking radio RX
+    serviceTx();
+    batteryService();
+    delay(2);
 }
