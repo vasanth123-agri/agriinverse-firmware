@@ -130,7 +130,7 @@ const char publish_ota_topic[]   = "relay/ota_ack";
 
 // Hop budget put in every command (same field as before). Lower it to
 // (relays your farthest node needs) + 1 for less traffic and faster retries.
-#define MESH_HOP_COUNT  8
+#define MESH_HOP_COUNT  6
 
 #define MESH_ATTEMPTS        3
 #define FLOOD_LEVEL_MS       1550   // node: FLOOD_SLOTS × FLOOD_SLOT_MS + jitter
@@ -240,9 +240,6 @@ struct MeshTxn {
     MeshJob  job;
     uint8_t  attempt  = 0;
     uint32_t deadline = 0;
-    bool     hopAcked = false;
-    uint8_t  hopRetries = 0;
-    uint32_t hopAckDeadline = 0;
 };
 
 struct SelfOtaJob {
@@ -289,18 +286,6 @@ static TaskHandle_t   otaTaskHandle     = nullptr;
 static PendingCmd pendingCmd[2];
 
 static MeshTxn  meshTxn;
-
-// Parent table learned from node route advertisements. Node IDs 1..15 are
-// currently used as VIds; gateway remains 0xBB.
-static uint8_t  meshParent[256] = {};
-static uint8_t  meshCost[256] = {};
-static uint32_t meshRouteSeq[256] = {};
-static uint32_t meshRouteBoot[256] = {};
-static uint32_t meshRouteSeen[256] = {};
-static uint32_t gatewayBeaconSeq = 0;
-static uint32_t lastGatewayBeacon = 0;
-#define ROUTE_STALE_MS 60000UL
-#define ROUTE_MAX_HOPS 8
 static volatile bool meshBusy = false;   // gates fixed-address LoRa TX
 static uint32_t meshNextFree  = 0;
 
@@ -639,112 +624,22 @@ void meshFinish() {
     meshNextFree   = millis() + MESH_GUARD_MS;
 }
 
-// Build a source route from gateway to the destination using the most recent
-// primary-parent advertisements. Returns false until the full chain is known.
-bool buildMeshPath(uint8_t target, uint8_t *path, uint8_t &pathLen) {
-    uint8_t reversePath[ROUTE_MAX_HOPS];
-    uint8_t count=0;
-    uint8_t current=target;
-    uint32_t now=millis();
-    while (current!=NODE3_ID) {
-        if (count>=ROUTE_MAX_HOPS || current==0 || meshRouteSeen[current]==0 ||
-            now-meshRouteSeen[current]>ROUTE_STALE_MS) return false;
-        uint8_t parent=meshParent[current];
-        if (parent==0 || parent==current) return false;
-        reversePath[count++]=current;
-        current=parent;
-    }
-    if (!count) return false;
-    pathLen=count;
-    for (uint8_t i=0;i<count;i++) path[i]=reversePath[count-1-i];
-    return true;
-}
-
-void handleRouteAdvertisement(DynamicJsonDocument &doc, int rssi) {
-    uint8_t origin=doc["originId"]|0;
-    uint8_t parent=doc["parentId"]|0;
-    uint8_t cost=doc["cost"]|255;
-    uint32_t seq=doc["seq"]|0;
-    uint32_t boot=doc["bootId"]|0;
-    if (origin<1 || origin>MAX_VALVES || origin==NODE3_ID || parent==0 || parent==origin || cost>ROUTE_MAX_HOPS || seq==0 || boot==0)
-        return;
-    if (meshRouteBoot[origin]==boot && meshRouteSeq[origin] &&
-        (int32_t)(seq-meshRouteSeq[origin])<=0) return;
-    meshRouteBoot[origin]=boot;
-    meshRouteSeq[origin]=seq;
-    meshParent[origin]=parent;
-    meshCost[origin]=cost;
-    meshRouteSeen[origin]=millis();
-    Serial.printf("[ROUTE] VId:%u parent:%u cost:%u RSSI:%d\n",origin,parent,cost,rssi);
-}
-
-void sendGatewayBeacon() {
-    StaticJsonDocument<128> doc;
-    doc["type"]="beacon"; doc["UId"]=DEVICE_ID; doc["root"]=NODE3_ID;
-    doc["cost"]=0; doc["seq"]=++gatewayBeaconSeq;
-    doc["msgId"]=newMsgId();
-    char buf[160];
-    uint16_t n=(uint16_t)serializeJson(doc,buf,sizeof(buf));
-    enqueueTxLo(BROADCAST_ID,NODE3_ID,(const uint8_t*)buf,n);
-}
-
 void meshTransmit() {
     MeshJob& j = meshTxn.job;
-    uint8_t path[ROUTE_MAX_HOPS];
-    uint8_t pathLen=0;
-    if (j.motorMesh || j.vId==0) {
-        // The existing motor node is a separate fixed-address device, not one
-        // of the six valve nodes in this parent-routed mesh.
-        LoRaTxPacket motorPkt;
-        motorPkt.dest=BROADCAST_ID; motorPkt.src=NODE3_ID;
-        motorPkt.len=j.payloadLen; memcpy(motorPkt.buf,j.payload,j.payloadLen);
-        if (xQueueSend(meshTxQueue,&motorPkt,pdMS_TO_TICKS(50))!=pdTRUE)
-            Serial.println("[MESH] Motor OTA TX queue full");
-        meshTxn.hopAcked=true;
-        meshTxn.deadline=millis()+meshTimeoutMs();
-        return;
-    }
-    if (!buildMeshPath(j.vId,path,pathLen)) {
-        Serial.printf("[ROUTE] No fresh route to VId:%u yet; waiting for advertisements\n",j.vId);
-        meshTxn.hopAcked=true;
-        meshBusy=false; // allow root beacons and route discovery while this job waits
-        meshTxn.deadline=millis()+8000UL;
-        return;
-    }
-
-    StaticJsonDocument<768> doc;
-    if (deserializeJson(doc,j.payload,j.payloadLen)!=DeserializationError::Ok) {
-        Serial.println("[MESH] Stored job JSON parse failed");
-        meshTxn.deadline=millis()+1000UL;
-        return;
-    }
-    meshBusy=true;
-    JsonArray p=doc.createNestedArray("path");
-    for (uint8_t i=0;i<pathLen;i++) p.add(path[i]);
-    doc["pathIndex"]=0;
-    char out[256];
-    size_t n=serializeJson(doc,out,sizeof(out));
-    if (n==0 || n>=sizeof(out)) {
-        Serial.println("[MESH] Routed packet exceeds LoRa payload buffer");
-        meshTxn.deadline=millis()+1000UL;
-        return;
-    }
-
     LoRaTxPacket pkt;
-    pkt.dest=path[0];
-    pkt.src=NODE3_ID;
-    pkt.len=(uint16_t)n;
-    memcpy(pkt.buf,out,n);
-    if (xQueueSend(meshTxQueue,&pkt,pdMS_TO_TICKS(50))!=pdTRUE)
+    pkt.dest = BROADCAST_ID;
+    pkt.src  = NODE3_ID;
+    pkt.len  = j.payloadLen;
+    memcpy(pkt.buf, j.payload, j.payloadLen);
+    if (xQueueSend(meshTxQueue, &pkt, pdMS_TO_TICKS(50)) != pdTRUE)
         Serial.println("⚠️ meshTxQueue full — attempt not sent");
 
-    meshTxn.hopAcked=false;
-    meshTxn.hopAckDeadline=millis()+1000UL;
-    uint32_t to=meshTimeoutMs();
-    meshTxn.deadline=millis()+to;
-    Serial.printf("📡 [Attempt %u/%d] routed %s → VId:%u firstHop:%u hops:%u msgId:%lu timeout:%lus\n",
-                  meshTxn.attempt,MESH_ATTEMPTS,j.kind==MK_OTA?"OTA":"VALVE CMD",
-                  j.vId,path[0],pathLen,(unsigned long)j.msgId,(unsigned long)(to/1000));
+    uint32_t to = meshTimeoutMs();
+    meshTxn.deadline = millis() + to;
+    Serial.printf("📡 [Attempt %u/%d] %s → %s%u msgId:%lu — timeout %lu s\n",
+                  meshTxn.attempt, MESH_ATTEMPTS, j.kind == MK_OTA ? "OTA" : "VALVE CMD",
+                  j.motorMesh ? "MOTOR " : "VId:", j.vId, (unsigned long)j.msgId,
+                  (unsigned long)(to / 1000));
 }
 
 // Same no_ack / ota_no_ack messages as v6.0.
@@ -784,8 +679,6 @@ void meshTick() {
         meshTxn.active  = true;
         meshTxn.job     = job;
         meshTxn.attempt = 1;
-        meshTxn.hopRetries = 0;
-        meshTxn.hopAcked = false;
         meshBusy        = true;
 
         char cmdStr[32];
@@ -799,29 +692,6 @@ void meshTick() {
         return;
     }
 
-    // If this job was waiting for route discovery, transmit as soon as the
-    // gateway learns a complete fresh parent chain; do not wait for the timer.
-    if (!meshBusy && !meshTxn.job.motorMesh && meshTxn.job.vId>0) {
-        uint8_t discoveredPath[ROUTE_MAX_HOPS]; uint8_t discoveredLen=0;
-        if (buildMeshPath(meshTxn.job.vId,discoveredPath,discoveredLen)) {
-            meshTxn.hopRetries=0; meshTxn.hopAcked=false;
-            meshTransmit();
-            return;
-        }
-    }
-
-    // First confirm that the immediate next hop received the frame. A missing
-    // hop ACK retries only this link; the end-to-end timer remains separate.
-    if (!meshTxn.hopAcked && (int32_t)(now-meshTxn.hopAckDeadline)>=0) {
-        if (meshTxn.hopRetries<2) {
-            meshTxn.hopRetries++;
-            Serial.printf("[MESH] First-hop ACK missing; retry link %u/2\n",meshTxn.hopRetries);
-            meshTransmit();
-            return;
-        }
-        meshTxn.hopAcked=true; // allow end-to-end timeout/retry to take over
-    }
-
     if ((int32_t)(now - meshTxn.deadline) < 0) return;
 
     if (meshTxn.attempt >= MESH_ATTEMPTS) {
@@ -829,8 +699,6 @@ void meshTick() {
         return;
     }
     meshTxn.attempt++;
-    meshTxn.hopRetries=0;
-    meshTxn.hopAcked=false;
     diag.cmdRetries++;
     Serial.printf("🔁 Retry with the same msgId\n");
     meshTransmit();
@@ -1541,18 +1409,6 @@ void handleLoRaPower(DynamicJsonDocument& loraDoc) {
 //  SECTION 25 — PACKET PROCESSING
 // =============================================================================
 
-// Link ACKs must use meshTxQueue: the LoRa task continues servicing this
-// queue while a valve-mesh transaction is active.
-void sendGatewayLinkAck(uint8_t dest, uint32_t packetId) {
-    StaticJsonDocument<96> d;
-    d["type"]="link_ack"; d["UId"]=DEVICE_ID; d["ackTo"]=packetId;
-    LoRaTxPacket tx;
-    tx.dest=dest; tx.src=NODE3_ID;
-    tx.len=(uint16_t)serializeJson(d,(char*)tx.buf,sizeof(tx.buf));
-    if (tx.len && xQueueSend(meshTxQueue,&tx,0)!=pdTRUE)
-        Serial.println("[MESH] Could not queue gateway hop ACK");
-}
-
 void processRxPacket(LoRaRxPacket& pkt) {
     String payload((char*)pkt.buf, pkt.len);
     payload.trim();
@@ -1576,21 +1432,6 @@ void processRxPacket(LoRaRxPacket& pkt) {
 
     const char* type = doc["type"] | "";
 
-    if (strcmp(type,"route_adv")==0) {
-        handleRouteAdvertisement(doc,pkt.rssi);
-        if (pkt.dest==NODE3_ID && doc["msgId"].is<uint32_t>())
-            sendGatewayLinkAck(pkt.src,doc["msgId"].as<uint32_t>());
-        return;
-    }
-    if (strcmp(type,"link_ack")==0) {
-        uint32_t ackTo=doc["ackTo"]|0;
-        if (meshTxn.active && ackTo==meshTxn.job.msgId) {
-            meshTxn.hopAcked=true;
-            Serial.printf("[MESH] First-hop ACK received for msgId:%lu\n",(unsigned long)ackTo);
-        }
-        return;
-    }
-
     // Our own commands / OTA relayed back by the valve nodes — nothing to do.
     if (strcmp(type, "command_broadcast") == 0 || strcmp(type, "ota") == 0) return;
 
@@ -1599,14 +1440,10 @@ void processRxPacket(LoRaRxPacket& pkt) {
     Serial.printf("   Payload: %s\n", payload.c_str());
 
     if (strcmp(type, "ack") == 0) {
-        if (pkt.dest==NODE3_ID && doc["msgId"].is<uint32_t>())
-            sendGatewayLinkAck(pkt.src,doc["msgId"].as<uint32_t>());
         if (doc.containsKey("VId")) handleMeshAck(doc, pkt.src);
         else                        handleLoRaAck(doc, pkt.src);
     }
     else if (strcmp(type, "ota_ack") == 0) {
-        if (pkt.dest==NODE3_ID && doc["msgId"].is<uint32_t>())
-            sendGatewayLinkAck(pkt.src,doc["msgId"].as<uint32_t>());
         if (doc.containsKey("VId")) handleMeshAck(doc, pkt.src);
         else Serial.println("⏭ ota_ack without VId — ignoring");
     }
@@ -1630,13 +1467,6 @@ void appTask(void* param) {
         while (xQueueReceive(rxQueue, &pkt, 0) == pdTRUE) processRxPacket(pkt);
 
         uint32_t now = millis();
-
-        // Root beacon seeds automatic parent discovery. Nodes relay route
-        // advertisements upstream; the gateway uses them to build source routes.
-        if (!meshBusy && now-lastGatewayBeacon>=5000UL) {
-            lastGatewayBeacon=now;
-            sendGatewayBeacon();
-        }
 
         // Valve mesh + motor OTA — one job at a time.
         meshTick();
@@ -1920,7 +1750,7 @@ void setup() {
     xTaskCreatePinnedToCore(displayTask, "Display", 4096,  NULL, 1, &displayTaskHandle, 1);
     xTaskCreatePinnedToCore(otaTask,     "OTA",     8192,  NULL, 1, &otaTaskHandle,     1);
 
-    Serial.println("✅ AgriInverse gateway v7.0 (LTE, parent-routed mesh) started");
+    Serial.println("✅ AgriInverse gateway v6.2 (LTE, smart mesh) started");
     vTaskSuspend(NULL);
 }
 
