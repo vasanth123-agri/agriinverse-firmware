@@ -1,55 +1,58 @@
 // =============================================================================
-//  AgriInverse — ESP32 LoRa/LTE Gateway  v6.2  (GSM, smart mesh, same formats)
+//  AgriInverse — ESP32 LoRa/WiFi Gateway  v6.1  (smart mesh, same formats)
 //
-//  Same as gateway v6.1 (WiFi), but AWS IoT is reached through the A7670
-//  LTE modem, as in gateway v5.3. Works with valve node v4.6 (also talks to
-//  v4.5 nodes — packets unchanged).
+//  Works with valve node v4.6 (also talks to v4.5 nodes — packets unchanged).
 //
 //  NO FORMAT CHANGES. LoRa command / OTA packets and the relay_ack, no_ack,
-//  ota_ack, ota_no_ack and power messages to AWS have the same fields as
-//  v5.3 / v6.0 / v6.1.
+//  ota_ack, ota_no_ack and power messages to AWS are byte-for-byte the same
+//  fields as v6.0.
 //
-//  WHAT CAME FROM WHERE
-//  --------------------
-//  From v5.3 (LTE): modem power-up on PWKEY, network + GPRS + NTP, MQTT over
-//    the modem with the AWS certificates, 10-min LTE watchdog (modem restart),
-//    GSM signal bars on the OLED, gateway self-OTA by joining wifi_ssid /
-//    wifi_pass from the OTA payload.
-//  From v6.1 (smart mesh): one valve-mesh job at a time, fixed-address
-//    traffic held while a mesh job is in flight, ≈22 s retry timeout,
-//    app-resend filter, valve OTA "accepted" handling, late OTA-failure
-//    reports, 384 B MQTT payloads, OLED retry line "V9 TRY 2/3 14s +3".
+//  CHANGES FROM v6.0  (behaviour only)
+//  -----------------------------------
+//  1. One valve-mesh transaction at a time. Valve commands, valve OTA and
+//     motor OTA (all sent to 0xD1) go into a job queue. The next job starts
+//     only after the current one is acked or has used its 3 attempts, so the
+//     gateway never has two commands and their relays on the air together.
+//     Before: one pending slot per VId, so a second command for the same
+//     node overwrote the first and its ack was lost — fixed by the queue.
+//  2. Fixed-address traffic (motor commands, MQTT status to the motor node)
+//     waits until no mesh transaction is in flight.
+//  3. Retry timeout computed from the hop count (≈22 s at hop 6, never
+//     below 12 s) instead of a fixed 90 s. A dead node now costs ≈1 min
+//     instead of 4.5 min. Retries still reuse the same msgId, so the valve
+//     never moves twice. Valve nodes v4.6 forget a msgId after 10 s, so
+//     they relay the retry.
+//  4. Valve OTA: node v4.6 sends ota_ack "ok" (detail "accepted — node is
+//     flashing") before downloading; a later "fail" ota_ack is still
+//     published as ota_no_ack, even after the job has finished.
+//  5. OTA packets longer than 237 B are refused (a relay adds "via" and
+//     would push them past the 253 B LoRa limit).
+//  6. FIX: MQTT publish buffer 256 → 384 B. A relay_ack with full FId/BId and
+//     battery fields was being cut off.
+//  7. OLED retry line: "V9 TRY 2/3 14s +3"  (+3 = jobs waiting).
+//  8. App resends (every 2 min until answered): a repeat of a command that is
+//     still queued or in flight (same VId + valve + command, or OTA for the
+//     same target) is ignored, and the original job sends the one relay_ack
+//     or no_ack. In v6.0 each resend overwrote the pending slot and reset
+//     its retry counter, so with a 2-min resend the 3rd attempt (at 3 min)
+//     was never reached and no_ack was never published.
+//     Full cycle is now ≈67 s at hop 6, so the answer normally arrives before
+//     the app's 2-min resend; the filter covers a busy queue.
 //
-//  Required library: TinyGSM fork with A7670 MQTT support (the one v5.3
-//  used — modem.mqtt_connect / mqtt_publish / mqtt_handle).
-//  Set the APN in SECTION 3.
-//
-//  OLED LAYOUT (128×64, SSD1306):
-//  ┌──────────────────────────────┐
-//  │ LoRa [▂▄▆█]    GSM [▂▄▆█]    │  row 0  — signal bars
-//  │ LORA:OK  MQTT:OK             │  row 16 — radio / cloud status
-//  │ CMD:V7 A open                │  row 28 — last command
-//  │ V7 TRY 2/3 14s +2            │  row 40 — retransmission state
-//  │ ERR:--           -82dBm      │  row 52 — error code + LoRa RSSI
-//  └──────────────────────────────┘
+//  Required library: PubSubClient. Set WIFI_SSID / WIFI_PASS in SECTION 3.
 // =============================================================================
 
-#define TINY_GSM_MODEM_A7670
-#define SerialMon  Serial
-#define SerialAT   Serial1
-#define TINY_GSM_DEBUG SerialMon
-#define GSM_PIN    ""
-
-#include <TinyGsmClient.h>
 #include <ArduinoJson.h>
 #include <SPI.h>
 #include <LoRa.h>
 #include <Wire.h>
 #include <Adafruit_GFX.h>
 #include <Adafruit_SSD1306.h>
-#include <WiFi.h>               // gateway self-OTA only
+#include <WiFi.h>
 #include <WiFiClientSecure.h>
+#include <PubSubClient.h>
 #include <HTTPUpdate.h>
+#include <time.h>
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "freertos/queue.h"
@@ -64,10 +67,6 @@
 // =============================================================================
 
 #define DEVICE_ID    "66"
-
-#define MODEM_RX     16
-#define MODEM_TX     17
-#define MODEM_PWKEY  4
 
 #define LORA_SS      5
 #define LORA_RST     14
@@ -92,12 +91,11 @@ Adafruit_SSD1306 display(SCREEN_W, SCREEN_H, &Wire, OLED_RESET);
 static bool oledOK = false;
 
 // =============================================================================
-//  SECTION 3 — LTE NETWORK & BROKER
+//  SECTION 3 — WIFI & BROKER
 // =============================================================================
 
-const char apn[]      = "iot.com";
-const char gprsUser[] = "";
-const char gprsPass[] = "";
+#define WIFI_SSID   "Sudha"
+#define WIFI_PASS   "sudha123!"
 
 const char broker[]            = "a2nvakoqnh614u-ats.iot.us-east-1.amazonaws.com";
 const int  broker_port         = 8883;
@@ -109,7 +107,11 @@ const char publish_topic[]       = "relay/ack";
 const char publish_power_topic[] = "relay/power";
 const char publish_ota_topic[]   = "relay/ota_ack";
 
-#define LTE_WATCHDOG_MS     (10UL * 60 * 1000)   // no MQTT this long → restart modem
+#define MQTT_BUFFER_SIZE    1024
+#define MQTT_KEEPALIVE_S    60
+#define WIFI_RETRY_MS       15000UL
+#define NO_MQTT_RESTART_MS  (10UL * 60 * 1000)
+#define NTP_WAIT_MS         20000UL
 
 // =============================================================================
 //  SECTION 4 — LoRa RF + MESH PARAMETERS  (timing must match valve node v4.6)
@@ -245,8 +247,6 @@ struct MeshTxn {
 struct SelfOtaJob {
     char deviceType[24] = {};
     char uid[32]        = {};
-    char ssid[64]       = {};
-    char pass[64]       = {};
     char url[220]       = {};
 };
 
@@ -257,8 +257,9 @@ struct SelfOtaJob {
 struct DisplayState {
     bool     loraActive   = false;
     bool     mqttOnline   = false;
+    bool     wifiOnline   = false;
     int      loraRSSI     = -120;
-    int      gsmRSSI      = 0;       // CSQ 0–31 from the modem
+    int      wifiRSSI     = -100;
     uint16_t errorCode    = ERR_NONE;
     char     lastCmd[32]  = "--";
 };
@@ -295,6 +296,7 @@ static uint32_t meshNextFree  = 0;
 
 static volatile bool     mqttOnline   = false;
 static volatile uint32_t lastLoRaRxMs = 0;
+static volatile bool     selfOtaBusy  = false;
 
 #define RETRY_RESULT_SHOW_MS 10000UL
 static char     retryResult[22]  = "";
@@ -313,7 +315,7 @@ struct Diag {
     uint32_t mqttPubOk;
     uint32_t mqttPubFail;
     uint32_t mqttReconnects;
-    uint32_t lteWatchdogFires;
+    uint32_t wifiReconnects;
     uint32_t radioReinits;
     uint32_t cmdRetries;
     uint32_t cmdAckAttempt1;
@@ -326,10 +328,11 @@ struct Diag {
 static Diag diag = {};
 
 // =============================================================================
-//  SECTION 12 — MODEM
+//  SECTION 12 — NETWORK CLIENTS
 // =============================================================================
 
-TinyGsm modem(SerialAT);
+WiFiClientSecure netClient;
+PubSubClient     mqtt(netClient);
 
 // =============================================================================
 //  SECTION 13 — FORWARD DECLARATIONS
@@ -349,6 +352,7 @@ void  handleLoRaAck(DynamicJsonDocument& loraDoc, uint8_t srcNode);
 void  handleMeshAck(DynamicJsonDocument& loraDoc, uint8_t srcNode);
 void  handleLoRaPower(DynamicJsonDocument& doc);
 void  mqttCallback(const char* topic, const uint8_t* payload, uint32_t len);
+void  mqttCallbackRaw(char* topic, byte* payload, unsigned int len);
 bool  mqttConnectOnce();
 void  enqueueValveCommand(uint8_t vId, const String& device, const String& valve,
                           const String& cmd, const String& fid, const String& bid);
@@ -781,8 +785,12 @@ void enqueueMqttStatus(bool connected) {
 }
 
 // =============================================================================
-//  SECTION 19 — MQTT CALLBACK  (runs inside modem.mqtt_handle() on mqttTask)
+//  SECTION 19 — MQTT CALLBACK  (runs inside mqtt.loop() on mqttTask)
 // =============================================================================
+
+void mqttCallbackRaw(char* topic, byte* payload, unsigned int len) {
+    mqttCallback(topic, (const uint8_t*)payload, (uint32_t)len);
+}
 
 void mqttCallback(const char* topic, const uint8_t* payload, uint32_t len) {
     char msgBuf[512];
@@ -910,33 +918,17 @@ void enqueueMeshOta(DynamicJsonDocument& doc, int vId, bool motorMesh) {
         publishOtaAck(false, j.deviceId, deviceType, "tx queue full");
 }
 
-// Gateway self-OTA: joins wifi_ssid / wifi_pass from the OTA payload (the LTE
-// link stays up for MQTT), downloads url and reboots. Runs on otaTask so the
-// download never stalls modem.mqtt_handle().
-void selfOtaUpdate(const char* deviceType, const char* uid,
-                   const char* ssid, const char* pass, const char* url) {
-    if (!ssid || !strlen(ssid) || !pass || !strlen(pass)) {
-        Serial.println("❌ Gateway OTA: missing wifi_ssid/wifi_pass");
-        publishOtaAck(false, uid, deviceType, "missing wifi credentials");
-        return;
-    }
-
-    Serial.printf("📶 Gateway OTA: joining WiFi '%s'...\n", ssid);
-    WiFi.mode(WIFI_STA);
-    WiFi.begin(ssid, pass);
-
-    uint32_t deadline = millis() + 20000UL;
-    while (WiFi.status() != WL_CONNECTED && millis() < deadline) vTaskDelay(pdMS_TO_TICKS(500));
-
+// Gateway self-OTA over the WiFi link already in use; MQTT paused meanwhile.
+void selfOtaUpdate(const char* deviceType, const char* uid, const char* url) {
     if (WiFi.status() != WL_CONNECTED) {
-        Serial.println("❌ Gateway OTA: WiFi join failed/timed out");
-        publishOtaAck(false, uid, deviceType, "wifi join failed");
-        WiFi.mode(WIFI_OFF);
+        publishOtaAck(false, uid, deviceType, "wifi not connected");
         return;
     }
 
-    Serial.printf("✅ WiFi joined, IP: %s — downloading %s\n",
-                  WiFi.localIP().toString().c_str(), url);
+    selfOtaBusy = true;
+    vTaskDelay(pdMS_TO_TICKS(1500));
+
+    Serial.printf("📶 Gateway OTA: downloading %s\n", url);
     Serial.printf("Free heap before OTA: %u bytes\n", ESP.getFreeHeap());
 
     const int MAX_ATTEMPTS = 3;
@@ -956,12 +948,12 @@ void selfOtaUpdate(const char* deviceType, const char* uid,
         if (attempt < MAX_ATTEMPTS) vTaskDelay(pdMS_TO_TICKS(3000));
     }
 
+    selfOtaBusy = false;
+
     if (result == HTTP_UPDATE_FAILED)
         publishOtaAck(false, uid, deviceType, httpUpdate.getLastErrorString().c_str());
     else if (result == HTTP_UPDATE_NO_UPDATES)
         publishOtaAck(false, uid, deviceType, "no update available at url");
-
-    WiFi.mode(WIFI_OFF);
 }
 
 void otaTask(void* param) {
@@ -969,7 +961,7 @@ void otaTask(void* param) {
         SelfOtaJob job;
         if (xQueueReceive(otaJobQueue, &job, portMAX_DELAY) == pdTRUE) {
             Serial.println("🚀 otaTask: starting self-OTA job");
-            selfOtaUpdate(job.deviceType, job.uid, job.ssid, job.pass, job.url);
+            selfOtaUpdate(job.deviceType, job.uid, job.url);
         }
     }
 }
@@ -1012,10 +1004,8 @@ void handleOtaCommand(DynamicJsonDocument& doc) {
 
     SelfOtaJob job;
     strlcpy(job.deviceType, deviceType, sizeof(job.deviceType));
-    strlcpy(job.uid,  doc["UId"] | DEVICE_ID,  sizeof(job.uid));
-    strlcpy(job.ssid, doc["wifi_ssid"] | "",   sizeof(job.ssid));
-    strlcpy(job.pass, doc["wifi_pass"] | "",   sizeof(job.pass));
-    strlcpy(job.url,  url,                     sizeof(job.url));
+    strlcpy(job.uid, doc["UId"] | DEVICE_ID, sizeof(job.uid));
+    strlcpy(job.url, url, sizeof(job.url));
 
     if (xQueueSend(otaJobQueue, &job, 0) != pdTRUE)
         publishOtaAck(false, job.uid, deviceType, "OTA already in progress");
@@ -1024,141 +1014,134 @@ void handleOtaCommand(DynamicJsonDocument& doc) {
 }
 
 // =============================================================================
-//  SECTION 20 — MQTT CONNECT  (A7670, as v5.3)
-//  Certificate set on every attempt, no disconnect-before-connect.
+//  SECTION 20 — WIFI / TIME / MQTT CONNECT
 // =============================================================================
 
+void wifiStart() {
+    WiFi.mode(WIFI_STA);
+    WiFi.setSleep(false);
+    WiFi.setAutoReconnect(true);
+    WiFi.begin(WIFI_SSID, WIFI_PASS);
+    Serial.printf("📶 WiFi: connecting to '%s'...\n", WIFI_SSID);
+}
+
+bool syncTime() {
+    configTime(0, 0, "pool.ntp.org", "time.google.com");
+    uint32_t deadline = millis() + NTP_WAIT_MS;
+    while (time(nullptr) < 1700000000 && millis() < deadline) vTaskDelay(pdMS_TO_TICKS(500));
+    bool ok = time(nullptr) >= 1700000000;
+    Serial.println(ok ? "✅ NTP time synced" : "⚠️ NTP sync timed out");
+    return ok;
+}
+
 bool mqttConnectOnce() {
-    modem.mqtt_set_certificate(root_ca, certificate, privateKey);
-    if (!modem.mqtt_connect(0, broker, broker_port, client_id, NULL, NULL, 120)) return false;
-    modem.mqtt_set_callback(mqttCallback);
-    modem.mqtt_subscribe(0, subscribe_topic, 0);
-    modem.mqtt_subscribe(0, ota_subscribe_topic, 0);
+    if (!mqtt.connect(client_id)) {
+        Serial.printf("❌ MQTT connect failed, state %d\n", mqtt.state());
+        return false;
+    }
+    mqtt.subscribe(subscribe_topic, 0);
+    mqtt.subscribe(ota_subscribe_topic, 0);
     return true;
 }
 
 // =============================================================================
-//  SECTION 21 — MQTT TASK  (Core 1, pri 3)
+//  SECTION 21 — MQTT TASK  (Core 1, pri 3)  — unchanged from v6.0
 // =============================================================================
 
 void mqttTask(void* param) {
+    netClient.setCACert(root_ca);
+    netClient.setCertificate(certificate);
+    netClient.setPrivateKey(privateKey);
+    netClient.setTimeout(15);
 
-    pinMode(MODEM_PWKEY, OUTPUT);
-    digitalWrite(MODEM_PWKEY, LOW);
-    vTaskDelay(pdMS_TO_TICKS(1500));
-    digitalWrite(MODEM_PWKEY, HIGH);
-    vTaskDelay(pdMS_TO_TICKS(5000));
+    mqtt.setServer(broker, broker_port);
+    mqtt.setCallback(mqttCallbackRaw);
+    mqtt.setBufferSize(MQTT_BUFFER_SIZE);
+    mqtt.setKeepAlive(MQTT_KEEPALIVE_S);
+    mqtt.setSocketTimeout(10);
 
-    Serial.println("📶 Modem booting...");
-    modem.init();
-    vTaskDelay(pdMS_TO_TICKS(500));
-    Serial.println("📶 Modem: " + modem.getModemInfo());
+    wifiStart();
 
-    modem.sendAT("+CNMP=38");          // LTE only
-    modem.waitResponse();
-
-    Serial.println("📶 Waiting for network...");
-    uint32_t netDeadline = millis() + 90000UL;
-    while (!modem.waitForNetwork(5000)) {
-        Serial.println("⏳ Registering...");
-        dState.gsmRSSI = modem.getSignalQuality();
-        if (millis() > netDeadline) {
-            Serial.println("🔄 Network timeout — restarting modem");
-            modem.restart();
-            vTaskDelay(pdMS_TO_TICKS(5000));
-            netDeadline = millis() + 90000UL;
-        }
-    }
-    Serial.println("✅ Network registered");
-
-    while (!modem.gprsConnect(apn, gprsUser, gprsPass)) {
-        Serial.println("⏳ GPRS retry 5 s...");
-        vTaskDelay(pdMS_TO_TICKS(5000));
-    }
-    Serial.println("✅ GPRS connected | IP: " + modem.localIP().toString());
-
-    modem.NTPServerSync("pool.ntp.org", 20);   // TLS needs a correct clock
-    vTaskDelay(pdMS_TO_TICKS(2000));
-    Serial.println("✅ NTP done");
-
-    modem.mqtt_begin(true);
-    modem.sendAT("+CMQTTCFG=\"keepalive\",0,120");
-    modem.waitResponse(2000);
-    modem.mqtt_set_callback(mqttCallback);
-
-    enum State { CONNECTING, CONNECTED };
-    State    state         = CONNECTING;
+    enum State { WAIT_WIFI, CONNECTING, CONNECTED };
+    State    state         = WAIT_WIFI;
+    bool     timeSynced    = false;
     uint32_t retryDelay    = MQTT_RETRY_MIN_MS;
     uint32_t nextRetry     = 0;
-    uint32_t lastHandleMs  = 0;
+    uint32_t lastWifiTry   = millis();
     uint32_t lastSuccessMs = millis();
-    uint32_t lastCsqMs     = 0;
+    uint32_t lastRssiMs    = 0;
     bool     notified      = false;
-    uint8_t  failCount     = 0;   // consecutive publish failures
+    uint8_t  failCount     = 0;
+
+    auto goOffline = [&](const char* why) {
+        if (state == CONNECTED) {
+            Serial.printf("⚠️ MQTT offline — %s\n", why);
+            enqueueMqttStatus(false);
+        }
+        mqttOnline        = false;
+        dState.mqttOnline = false;
+        notified          = false;
+    };
 
     for (;;) {
         uint32_t now = millis();
+        bool wifiUp = (WiFi.status() == WL_CONNECTED);
+        dState.wifiOnline = wifiUp;
 
-        // Pump the modem every 10 ms — incoming commands arrive here.
-        if (now - lastHandleMs >= 10) {
-            lastHandleMs = now;
-            modem.mqtt_handle();
+        if (now - lastRssiMs >= 2000UL) {
+            lastRssiMs = now;
+            dState.wifiRSSI = wifiUp ? WiFi.RSSI() : -100;
         }
 
-        if (now - lastCsqMs >= 10000UL) {
-            lastCsqMs      = now;
-            dState.gsmRSSI = modem.getSignalQuality();   // CSQ 0–31
+        if (selfOtaBusy) {
+            if (mqtt.connected()) mqtt.disconnect();
+            goOffline("paused for gateway OTA");
+            state = WAIT_WIFI;
+            lastSuccessMs = now;
+            vTaskDelay(pdMS_TO_TICKS(100));
+            continue;
         }
 
-        // Drain one publish per pass (QoS 0, as v5.3).
-        if (state == CONNECTED) {
-            MqttPubReq req;
-            if (xQueueReceive(mqttPubQueue, &req, 0) == pdTRUE) {
-                if (modem.mqtt_publish(0, req.topic, req.payload, 0)) {
-                    diag.mqttPubOk++;
-                    failCount = 0;
-                    Serial.printf("✅ Published → [%s]: %s\n", req.topic, req.payload);
-                } else {
-                    diag.mqttPubFail++;
-                    Serial.println("❌ Publish failed — re-queuing");
-                    xQueueSendToFront(mqttPubQueue, &req, 0);   // keep the order
-                    if (++failCount >= MAX_MQTT_FAILURES) {
-                        failCount         = 0;
-                        notified          = false;
-                        state             = CONNECTING;
-                        mqttOnline        = false;
-                        dState.mqttOnline = false;
-                        nextRetry         = now + retryDelay;
-                    }
-                }
+        if (state != CONNECTED && (now - lastSuccessMs) > NO_MQTT_RESTART_MS) {
+            Serial.println("🔄 No MQTT for too long — restarting gateway");
+            vTaskDelay(pdMS_TO_TICKS(200));
+            ESP.restart();
+        }
+
+        if (!wifiUp) {
+            if (state != WAIT_WIFI) {
+                goOffline("WiFi lost");
+                state = WAIT_WIFI;
             }
+            if (now - lastWifiTry >= WIFI_RETRY_MS) {
+                lastWifiTry = now;
+                diag.wifiReconnects++;
+                Serial.println("📶 WiFi down — reconnecting");
+                WiFi.disconnect();
+                WiFi.begin(WIFI_SSID, WIFI_PASS);
+            }
+            vTaskDelay(pdMS_TO_TICKS(100));
+            continue;
         }
 
         switch (state) {
+        case WAIT_WIFI:
+            Serial.printf("✅ WiFi connected | IP: %s  RSSI: %d dBm\n",
+                          WiFi.localIP().toString().c_str(), WiFi.RSSI());
+            if (!timeSynced) timeSynced = syncTime();
+            state      = CONNECTING;
+            nextRetry  = 0;
+            retryDelay = MQTT_RETRY_MIN_MS;
+            break;
+
         case CONNECTING:
             if (now < nextRetry) break;
-
-            if ((now - lastSuccessMs) > LTE_WATCHDOG_MS) {
-                diag.lteWatchdogFires++;
-                Serial.println("🔄 LTE watchdog — restarting modem");
-                modem.restart();
-                vTaskDelay(pdMS_TO_TICKS(5000));
-                modem.waitForNetwork(15000);
-                modem.gprsConnect(apn, gprsUser, gprsPass);
-                modem.NTPServerSync("pool.ntp.org", 20);
-                vTaskDelay(pdMS_TO_TICKS(1000));
-                lastSuccessMs = millis();
-                retryDelay    = MQTT_RETRY_MIN_MS;
-                nextRetry     = 0;
-                break;
-            }
-
+            if (!timeSynced) timeSynced = syncTime();
             Serial.println("🔌 MQTT connecting...");
             if (mqttConnectOnce()) {
                 state             = CONNECTED;
                 retryDelay        = MQTT_RETRY_MIN_MS;
                 lastSuccessMs     = millis();
-                notified          = false;
                 failCount         = 0;
                 mqttOnline        = true;
                 dState.mqttOnline = true;
@@ -1166,22 +1149,18 @@ void mqttTask(void* param) {
                 Serial.println("✅ MQTT connected");
             } else {
                 Serial.printf("❌ MQTT connect failed — retry in %lu s\n", retryDelay / 1000);
-                mqttOnline        = false;
-                dState.mqttOnline = false;
-                nextRetry  = now + retryDelay;
+                nextRetry  = millis() + retryDelay;
                 retryDelay = min(retryDelay * 2, (uint32_t)MQTT_RETRY_MAX_MS);
             }
             break;
 
         case CONNECTED:
-            if (!modem.mqtt_connected()) {
-                Serial.println("⚠️ MQTT dropped");
-                mqttOnline        = false;
-                dState.mqttOnline = false;
-                enqueueMqttStatus(false);
-                notified  = false;
+            mqtt.loop();
+
+            if (!mqtt.connected()) {
+                goOffline("connection dropped");
                 state     = CONNECTING;
-                nextRetry = now + retryDelay;
+                nextRetry = millis() + retryDelay;
                 break;
             }
             if (!notified) {
@@ -1189,6 +1168,28 @@ void mqttTask(void* param) {
                 notified = true;
             }
             lastSuccessMs = now;
+
+            {
+                MqttPubReq req;
+                if (xQueueReceive(mqttPubQueue, &req, 0) == pdTRUE) {
+                    if (mqtt.publish(req.topic, req.payload)) {
+                        diag.mqttPubOk++;
+                        failCount = 0;
+                        Serial.printf("✅ Published → [%s]: %s\n", req.topic, req.payload);
+                    } else {
+                        diag.mqttPubFail++;
+                        Serial.println("❌ Publish failed — re-queuing");
+                        xQueueSendToFront(mqttPubQueue, &req, 0);
+                        if (++failCount >= MAX_MQTT_FAILURES) {
+                            failCount = 0;
+                            mqtt.disconnect();
+                            goOffline("repeated publish failures");
+                            state     = CONNECTING;
+                            nextRetry = millis() + retryDelay;
+                        }
+                    }
+                }
+            }
             break;
         }
 
@@ -1537,12 +1538,12 @@ int rssiToLoRaBars(int rssi) {
     return 0;
 }
 
-int csqToGsmBars(int csq) {
-    if (csq == 99 || csq <= 0) return 0;   // 99 = not known
-    if (csq >= 20) return 4;
-    if (csq >= 15) return 3;
-    if (csq >= 10) return 2;
-    if (csq >=  5) return 1;
+int rssiToWifiBars(int rssi) {
+    if (!dState.wifiOnline) return 0;
+    if (rssi >= -55) return 4;
+    if (rssi >= -65) return 3;
+    if (rssi >= -75) return 2;
+    if (rssi >= -85) return 1;
     return 0;
 }
 
@@ -1605,16 +1606,16 @@ void oledRender() {
     display.print("LoRa");
     oledDrawSignalBars(28, 0, rssiToLoRaBars(dState.loraRSSI));
 
-    display.setCursor(72, 0);
-    display.print("GSM");
-    oledDrawSignalBars(96, 0, csqToGsmBars(dState.gsmRSSI));
+    display.setCursor(66, 0);
+    display.print("WiFi");
+    oledDrawSignalBars(96, 0, rssiToWifiBars(dState.wifiRSSI));
 
     display.setCursor(0, 16);
     display.print("LORA:");
     display.print(dState.loraActive ? "OK" : "FAIL");
     display.setCursor(64, 16);
     display.print("MQTT:");
-    display.print(dState.mqttOnline ? "OK" : "--");
+    display.print(dState.mqttOnline ? "OK" : (dState.wifiOnline ? "--" : "NOWIFI"));
 
     display.setCursor(0, 28);
     display.print("CMD:");
@@ -1651,7 +1652,7 @@ void displayTask(void* param) {
 // =============================================================================
 
 void printDiagnostics() {
-    Serial.println("\n══════════ GATEWAY v6.2 (LTE, smart mesh) DIAGNOSTICS ══════════");
+    Serial.println("\n══════════ GATEWAY v6.1 (smart mesh) DIAGNOSTICS ══════════");
     Serial.printf("  LoRa RX total:     %lu\n", diag.rxTotal);
     Serial.printf("  RX dest drops:     %lu\n", diag.rxDroppedDest);
     Serial.printf("  RX JSON drops:     %lu\n", diag.rxDroppedJson);
@@ -1668,10 +1669,11 @@ void printDiagnostics() {
     Serial.printf("  Mesh timeout:      %lu ms per attempt\n", (unsigned long)meshTimeoutMs());
     Serial.printf("  MQTT pub OK/fail:  %lu / %lu\n", diag.mqttPubOk, diag.mqttPubFail);
     Serial.printf("  MQTT reconnects:   %lu\n", diag.mqttReconnects);
-    Serial.printf("  LTE watchdogs:     %lu\n", diag.lteWatchdogFires);
+    Serial.printf("  WiFi reconnects:   %lu\n", diag.wifiReconnects);
     Serial.printf("  Radio reinits:     %lu\n", diag.radioReinits);
     Serial.printf("  LoRa RSSI:         %d dBm\n", dState.loraRSSI);
-    Serial.printf("  GSM CSQ:           %d\n", dState.gsmRSSI);
+    Serial.printf("  WiFi RSSI:         %d dBm (%s)\n", dState.wifiRSSI,
+                  dState.wifiOnline ? "connected" : "down");
     Serial.printf("  Free heap:         %u B\n", esp_get_free_heap_size());
     Serial.printf("  Stack HWM lora/mqtt/app/disp: %u / %u / %u / %u\n",
                   uxTaskGetStackHighWaterMark(loraTaskHandle),
@@ -1694,9 +1696,8 @@ void printDiagnostics() {
 // =============================================================================
 
 void setup() {
-    SerialMon.begin(115200);
-    SerialAT.begin(115200, SERIAL_8N1, MODEM_RX, MODEM_TX);
-    delay(2000);
+    Serial.begin(115200);
+    delay(1000);
 
     Wire.begin(OLED_SDA, OLED_SCL);
     if (display.begin(SSD1306_SWITCHCAPVCC, OLED_ADDR)) {
@@ -1707,7 +1708,7 @@ void setup() {
         display.setCursor(20, 20);
         display.println("AgriInverse GW");
         display.setCursor(14, 35);
-        display.println("v6.2 LTE mesh");
+        display.println("v6.1 smart mesh");
         display.display();
         Serial.println("✅ OLED ready");
     } else {
@@ -1750,7 +1751,7 @@ void setup() {
     xTaskCreatePinnedToCore(displayTask, "Display", 4096,  NULL, 1, &displayTaskHandle, 1);
     xTaskCreatePinnedToCore(otaTask,     "OTA",     8192,  NULL, 1, &otaTaskHandle,     1);
 
-    Serial.println("✅ AgriInverse gateway v6.2 (LTE, smart mesh) started");
+    Serial.println("✅ AgriInverse gateway v6.1 (smart mesh) started");
     vTaskSuspend(NULL);
 }
 
