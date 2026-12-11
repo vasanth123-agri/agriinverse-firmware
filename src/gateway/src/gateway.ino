@@ -1,5 +1,5 @@
 // =============================================================================
-//  AgriInverse — ESP32 LoRa/WiFi Gateway  v8.1-WiFi
+//  AgriInverse — ESP32 LoRa/LTE Gateway  v8.1
 //  (hybrid unicast mesh + listen-before-talk)
 //
 //  Works with valve node v4.7 (same file set). NOT compiled/tested on hardware.
@@ -17,9 +17,9 @@
 //   4. Mesh TX queue 4 -> 8 (link-ACKs were dropped when it filled).
 //   5. Diagnostics: LoRa TX failures and CRC errors.
 //   6. MQTT QoS 1 (AWS IoT supports QoS 0 and 1) + duplicate-delivery filter.
-//   7. WiFi: PubSubClient publishes QoS 0 only; subscriptions use QoS 1.
-//   8. Persistent MQTT session (cleanSession = false): commands sent while the
-//      gateway is offline are queued by AWS and delivered when it reconnects.
+//   7. MQTT stability: keepalive 60 s, modem MQTT service re-initialised after
+//      a modem restart, data link re-checked on failed reconnects, link
+//      checked every 2 s (2 misses = drop) instead of every 10 ms.
 //
 //  ADDRESSING: every LoRa packet is [dest][src][JSON] and dest is always ONE
 //  address — valve 1..15 or gateway 0xBB. Nothing is broadcast to the valves.
@@ -43,14 +43,11 @@
 //  MQTT/AWS message formats are unchanged (relay_ack, no_ack, ota_ack,
 //  ota_no_ack, power).
 //
-//  NETWORK: WiFi + PubSubClient (same WiFi/MQTT task as gateway v6.1).
-//  Gateway self-OTA downloads over the same WiFi; MQTT is paused meanwhile.
-//
-//  Required library: PubSubClient. Set WIFI_SSID / WIFI_PASS in SECTION 3.
+//  Required library: TinyGSM fork with A7670 MQTT support. Set the APN in SECTION 3.
 //
 //  OLED LAYOUT (128×64, SSD1306):
 //  ┌──────────────────────────────┐
-//  │ LoRa [▂▄▆█]   WiFi [▂▄▆█]    │
+//  │ LoRa [▂▄▆█]    GSM [▂▄▆█]    │
 //  │ LORA:OK  MQTT:OK             │
 //  │ CMD:V7 A open                │
 //  │ V7 TRY 2/4 14s +2            │
@@ -58,17 +55,22 @@
 //  └──────────────────────────────┘
 // =============================================================================
 
+#define TINY_GSM_MODEM_A7670
+#define SerialMon  Serial
+#define SerialAT   Serial1
+#define TINY_GSM_DEBUG SerialMon
+#define GSM_PIN    ""
+
+#include <TinyGsmClient.h>
 #include <ArduinoJson.h>
 #include <SPI.h>
-#include "AgriLoRaRadio.h"     // v2 polling driver (replaces RadioHeadCompat.h), no interrupts
+#include "RadioHeadCompat.h"     // v2 polling driver (replaces RadioHeadCompat.h), no interrupts
 #include <Wire.h>
 #include <Adafruit_GFX.h>
 #include <Adafruit_SSD1306.h>
-#include <WiFi.h>
+#include <WiFi.h>               // gateway self-OTA only
 #include <WiFiClientSecure.h>
-#include <PubSubClient.h>
 #include <HTTPUpdate.h>
-#include <time.h>
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "freertos/queue.h"
@@ -83,6 +85,10 @@
 // =============================================================================
 
 #define DEVICE_ID    "66"
+
+#define MODEM_RX     16
+#define MODEM_TX     17
+#define MODEM_PWKEY  4
 
 #define LORA_SS      5
 #define LORA_RST     14
@@ -110,11 +116,12 @@ Adafruit_SSD1306 display(SCREEN_W, SCREEN_H, &Wire, OLED_RESET);
 static bool oledOK = false;
 
 // =============================================================================
-//  SECTION 3 — WIFI & BROKER
+//  SECTION 3 — LTE NETWORK & BROKER
 // =============================================================================
 
-#define WIFI_SSID   "Sudha"
-#define WIFI_PASS   "sudha123!"
+const char apn[]      = "iot.com";
+const char gprsUser[] = "";
+const char gprsPass[] = "";
 
 const char broker[]            = "a2nvakoqnh614u-ats.iot.us-east-1.amazonaws.com";
 const int  broker_port         = 8883;
@@ -126,15 +133,13 @@ const char publish_topic[]       = "relay/ack";
 const char publish_power_topic[] = "relay/power";
 const char publish_ota_topic[]   = "relay/ota_ack";
 
-#define MQTT_BUFFER_SIZE    1024
-#define MQTT_KEEPALIVE_S    60
-#define MQTT_SUB_QOS        1        // PubSubClient: subscribe QoS 0/1, publish QoS 0 only
-#define MQTT_CLEAN_SESSION  false    // false = persistent session: AWS keeps QoS 1 commands
-                                     // published while the gateway was offline and
-                                     // delivers them on reconnect
-#define WIFI_RETRY_MS       15000UL
-#define NO_MQTT_RESTART_MS  (10UL * 60 * 1000)
-#define NTP_WAIT_MS         20000UL
+#define LTE_WATCHDOG_MS     (10UL * 60 * 1000)
+#define MQTT_QOS            1        // AWS IoT: 0 or 1 (2 is not supported)
+#define MQTT_KEEPALIVE_S    60       // carrier NATs drop idle TCP after a few minutes
+#define MQTT_LINK_CHECK_MS  2000UL   // how often to ask the modem if MQTT is up
+// PERSISTENT SESSION: so AWS keeps QoS 1 commands sent while the gateway is
+// offline, the CONNECT must use clean_session = 0. The TinyGSM fork builds the
+// AT+CMQTTCONNECT command itself — see the note in mqttConnectOnce().
 
 // =============================================================================
 //  SECTION 4 — LoRa RF + MESH PARAMETERS  (must match valve node v4.7)
@@ -280,6 +285,8 @@ struct MeshTxn {
 struct SelfOtaJob {
     char deviceType[24] = {};
     char uid[32]        = {};
+    char ssid[64]       = {};
+    char pass[64]       = {};
     char url[220]       = {};
 };
 
@@ -290,9 +297,8 @@ struct SelfOtaJob {
 struct DisplayState {
     bool     loraActive   = false;
     bool     mqttOnline   = false;
-    bool     wifiOnline   = false;
     int      loraRSSI     = -120;
-    int      wifiRSSI     = -100;
+    int      gsmRSSI      = 0;
     uint16_t errorCode    = ERR_NONE;
     char     lastCmd[32]  = "--";
 };
@@ -366,7 +372,6 @@ static const StaticRoute STATIC_ROUTES[MAX_VALVES + 1][MAX_STATIC_ALTS] = {
 
 static volatile bool     mqttOnline   = false;
 static volatile uint32_t lastLoRaRxMs = 0;
-static volatile bool     selfOtaBusy  = false;
 
 #define RETRY_RESULT_SHOW_MS 10000UL
 static char     retryResult[22]  = "";
@@ -385,7 +390,7 @@ struct Diag {
     uint32_t mqttPubOk;
     uint32_t mqttPubFail;
     uint32_t mqttReconnects;
-    uint32_t wifiReconnects;
+    uint32_t lteWatchdogFires;
     uint32_t radioReinits;
     uint32_t cmdRetries;
     uint32_t cmdAckAttempt1;
@@ -400,11 +405,10 @@ struct Diag {
 static Diag diag = {};
 
 // =============================================================================
-//  SECTION 12 — NETWORK CLIENTS
+//  SECTION 12 — MODEM
 // =============================================================================
 
-WiFiClientSecure netClient;
-PubSubClient     mqtt(netClient);
+TinyGsm modem(SerialAT);
 
 // =============================================================================
 //  SECTION 13 — FORWARD DECLARATIONS
@@ -424,7 +428,6 @@ void  handleLoRaAck(DynamicJsonDocument& loraDoc, uint8_t srcNode);
 void  handleMeshAck(DynamicJsonDocument& loraDoc, uint8_t srcNode);
 void  handleLoRaPower(DynamicJsonDocument& doc);
 void  mqttCallback(const char* topic, const uint8_t* payload, uint32_t len);
-void  mqttCallbackRaw(char* topic, byte* payload, unsigned int len);
 bool  mqttConnectOnce();
 void  enqueueValveCommand(uint8_t vId, const String& device, const String& valve,
                           const String& cmd, const String& fid, const String& bid);
@@ -1039,12 +1042,8 @@ void enqueueMqttStatus(bool connected) {
 }
 
 // =============================================================================
-//  SECTION 19 — MQTT CALLBACK  (runs inside mqtt.loop() on mqttTask)
+//  SECTION 19 — MQTT CALLBACK  (runs inside modem.mqtt_handle() on mqttTask)
 // =============================================================================
-
-void mqttCallbackRaw(char* topic, byte* payload, unsigned int len) {
-    mqttCallback(topic, (const uint8_t*)payload, (uint32_t)len);
-}
 
 // QoS 1 is "at least once": AWS may deliver the same message twice (e.g. after a
 // reconnect). Identical topic+payload seen within MQTT_DUP_WINDOW_MS is ignored.
@@ -1209,17 +1208,30 @@ void enqueueMeshOta(DynamicJsonDocument& doc, int vId, bool motorMesh) {
         publishOtaAck(false, j.deviceId, deviceType, "tx queue full");
 }
 
-// Gateway self-OTA over the WiFi link already in use; MQTT paused meanwhile.
-void selfOtaUpdate(const char* deviceType, const char* uid, const char* url) {
-    if (WiFi.status() != WL_CONNECTED) {
-        publishOtaAck(false, uid, deviceType, "wifi not connected");
+void selfOtaUpdate(const char* deviceType, const char* uid,
+                   const char* ssid, const char* pass, const char* url) {
+    if (!ssid || !strlen(ssid) || !pass || !strlen(pass)) {
+        Serial.println("❌ Gateway OTA: missing wifi_ssid/wifi_pass");
+        publishOtaAck(false, uid, deviceType, "missing wifi credentials");
         return;
     }
 
-    selfOtaBusy = true;
-    vTaskDelay(pdMS_TO_TICKS(1500));
+    Serial.printf("📶 Gateway OTA: joining WiFi '%s'...\n", ssid);
+    WiFi.mode(WIFI_STA);
+    WiFi.begin(ssid, pass);
 
-    Serial.printf("📶 Gateway OTA: downloading %s\n", url);
+    uint32_t deadline = millis() + 20000UL;
+    while (WiFi.status() != WL_CONNECTED && millis() < deadline) vTaskDelay(pdMS_TO_TICKS(500));
+
+    if (WiFi.status() != WL_CONNECTED) {
+        Serial.println("❌ Gateway OTA: WiFi join failed/timed out");
+        publishOtaAck(false, uid, deviceType, "wifi join failed");
+        WiFi.mode(WIFI_OFF);
+        return;
+    }
+
+    Serial.printf("✅ WiFi joined, IP: %s — downloading %s\n",
+                  WiFi.localIP().toString().c_str(), url);
     Serial.printf("Free heap before OTA: %u bytes\n", ESP.getFreeHeap());
 
     const int MAX_ATTEMPTS = 3;
@@ -1239,12 +1251,12 @@ void selfOtaUpdate(const char* deviceType, const char* uid, const char* url) {
         if (attempt < MAX_ATTEMPTS) vTaskDelay(pdMS_TO_TICKS(3000));
     }
 
-    selfOtaBusy = false;
-
     if (result == HTTP_UPDATE_FAILED)
         publishOtaAck(false, uid, deviceType, httpUpdate.getLastErrorString().c_str());
     else if (result == HTTP_UPDATE_NO_UPDATES)
         publishOtaAck(false, uid, deviceType, "no update available at url");
+
+    WiFi.mode(WIFI_OFF);
 }
 
 void otaTask(void* param) {
@@ -1252,7 +1264,7 @@ void otaTask(void* param) {
         SelfOtaJob job;
         if (xQueueReceive(otaJobQueue, &job, portMAX_DELAY) == pdTRUE) {
             Serial.println("🚀 otaTask: starting self-OTA job");
-            selfOtaUpdate(job.deviceType, job.uid, job.url);
+            selfOtaUpdate(job.deviceType, job.uid, job.ssid, job.pass, job.url);
         }
     }
 }
@@ -1295,8 +1307,10 @@ void handleOtaCommand(DynamicJsonDocument& doc) {
 
     SelfOtaJob job;
     strlcpy(job.deviceType, deviceType, sizeof(job.deviceType));
-    strlcpy(job.uid, doc["UId"] | DEVICE_ID, sizeof(job.uid));
-    strlcpy(job.url, url, sizeof(job.url));
+    strlcpy(job.uid,  doc["UId"] | DEVICE_ID,  sizeof(job.uid));
+    strlcpy(job.ssid, doc["wifi_ssid"] | "",   sizeof(job.ssid));
+    strlcpy(job.pass, doc["wifi_pass"] | "",   sizeof(job.pass));
+    strlcpy(job.url,  url,                     sizeof(job.url));
 
     if (xQueueSend(otaJobQueue, &job, 0) != pdTRUE)
         publishOtaAck(false, job.uid, deviceType, "OTA already in progress");
@@ -1305,146 +1319,178 @@ void handleOtaCommand(DynamicJsonDocument& doc) {
 }
 
 // =============================================================================
-//  SECTION 20 — WIFI / TIME / MQTT CONNECT
+//  SECTION 20 — MQTT CONNECT  (A7670)
 // =============================================================================
 
-void wifiStart() {
-    WiFi.mode(WIFI_STA);
-    WiFi.setSleep(false);
-    WiFi.setAutoReconnect(true);
-    WiFi.begin(WIFI_SSID, WIFI_PASS);
-    Serial.printf("📶 WiFi: connecting to '%s'...\n", WIFI_SSID);
+// Starts the modem's MQTT service. Needed at boot AND after every modem
+// restart — a restart stops the service, so reconnects would fail until the
+// next watchdog without this.
+void modemMqttServiceStart() {
+    modem.mqtt_begin(true);
+    modem.sendAT("+CMQTTCFG=\"keepalive\",0," + String(MQTT_KEEPALIVE_S));
+    modem.waitResponse(2000);
+    modem.mqtt_set_callback(mqttCallback);
 }
 
-bool syncTime() {
-    configTime(0, 0, "pool.ntp.org", "time.google.com");
-    uint32_t deadline = millis() + NTP_WAIT_MS;
-    while (time(nullptr) < 1700000000 && millis() < deadline) vTaskDelay(pdMS_TO_TICKS(500));
-    bool ok = time(nullptr) >= 1700000000;
-    Serial.println(ok ? "✅ NTP time synced" : "⚠️ NTP sync timed out");
-    return ok;
+// Plain A7670 AT command, so it works with any TinyGSM fork version.
+void modemMqttDisconnect() {
+    modem.sendAT("+CMQTTDISC=0,60");
+    modem.waitResponse(3000);
 }
 
 bool mqttConnectOnce() {
-    // Full PubSubClient overload; the last argument is cleanSession.
-    if (!mqtt.connect(client_id, nullptr, nullptr, nullptr, 0, false, nullptr, MQTT_CLEAN_SESSION)) {
-        Serial.printf("❌ MQTT connect failed, state %d\n", mqtt.state());
-        return false;
-    }
-    bool ok = mqtt.subscribe(subscribe_topic, MQTT_SUB_QOS);
-    ok      = mqtt.subscribe(ota_subscribe_topic, MQTT_SUB_QOS) && ok;
-    if (!ok) {
-        Serial.println("❌ MQTT subscribe failed — check the AWS IoT policy");
-        mqtt.disconnect();
-        return false;
-    }
+    // For a persistent session, edit the TinyGSM fork once: in its A76xx MQTT
+    // file, find the line that builds  AT+CMQTTCONNECT=<idx>,"tcp://...",<keepalive>,1
+    // and change the last ",1" (clean_session) to ",0".
+    modem.mqtt_set_certificate(root_ca, certificate, privateKey);
+    if (!modem.mqtt_connect(0, broker, broker_port, client_id, NULL, NULL, MQTT_KEEPALIVE_S)) return false;
+    modem.mqtt_set_callback(mqttCallback);
+    modem.mqtt_subscribe(0, subscribe_topic, MQTT_QOS);
+    modem.mqtt_subscribe(0, ota_subscribe_topic, MQTT_QOS);
     return true;
 }
 
 // =============================================================================
-//  SECTION 21 — MQTT TASK  (Core 1, pri 3)  — same as gateway v6.1
+//  SECTION 21 — MQTT TASK  (Core 1, pri 3)
 // =============================================================================
 
 void mqttTask(void* param) {
-    netClient.setCACert(root_ca);
-    netClient.setCertificate(certificate);
-    netClient.setPrivateKey(privateKey);
-    netClient.setTimeout(15);
 
-    mqtt.setServer(broker, broker_port);
-    mqtt.setCallback(mqttCallbackRaw);
-    mqtt.setBufferSize(MQTT_BUFFER_SIZE);
-    mqtt.setKeepAlive(MQTT_KEEPALIVE_S);
-    mqtt.setSocketTimeout(10);
+    pinMode(MODEM_PWKEY, OUTPUT);
+    digitalWrite(MODEM_PWKEY, LOW);
+    vTaskDelay(pdMS_TO_TICKS(1500));
+    digitalWrite(MODEM_PWKEY, HIGH);
+    vTaskDelay(pdMS_TO_TICKS(5000));
 
-    wifiStart();
+    Serial.println("📶 Modem booting...");
+    modem.init();
+    vTaskDelay(pdMS_TO_TICKS(500));
+    Serial.println("📶 Modem: " + modem.getModemInfo());
 
-    enum State { WAIT_WIFI, CONNECTING, CONNECTED };
-    State    state         = WAIT_WIFI;
-    bool     timeSynced    = false;
+    modem.sendAT("+CNMP=38");          // LTE only
+    modem.waitResponse();
+
+    Serial.println("📶 Waiting for network...");
+    uint32_t netDeadline = millis() + 90000UL;
+    while (!modem.waitForNetwork(5000)) {
+        Serial.println("⏳ Registering...");
+        dState.gsmRSSI = modem.getSignalQuality();
+        if (millis() > netDeadline) {
+            Serial.println("🔄 Network timeout — restarting modem");
+            modem.restart();
+            vTaskDelay(pdMS_TO_TICKS(5000));
+            netDeadline = millis() + 90000UL;
+        }
+    }
+    Serial.println("✅ Network registered");
+
+    while (!modem.gprsConnect(apn, gprsUser, gprsPass)) {
+        Serial.println("⏳ GPRS retry 5 s...");
+        vTaskDelay(pdMS_TO_TICKS(5000));
+    }
+    Serial.println("✅ GPRS connected | IP: " + modem.localIP().toString());
+
+    modem.NTPServerSync("pool.ntp.org", 20);   // TLS needs a correct clock
+    vTaskDelay(pdMS_TO_TICKS(2000));
+    Serial.println("✅ NTP done");
+
+    modemMqttServiceStart();
+
+    enum State { CONNECTING, CONNECTED };
+    State    state         = CONNECTING;
     uint32_t retryDelay    = MQTT_RETRY_MIN_MS;
     uint32_t nextRetry     = 0;
-    uint32_t lastWifiTry   = millis();
+    uint32_t lastHandleMs  = 0;
     uint32_t lastSuccessMs = millis();
-    uint32_t lastRssiMs    = 0;
+    uint32_t lastCsqMs     = 0;
+    uint32_t lastLinkChkMs = 0;
+    uint8_t  linkMisses    = 0;
+    uint8_t  connFails     = 0;
     bool     notified      = false;
     uint8_t  failCount     = 0;
 
-    auto goOffline = [&](const char* why) {
-        if (state == CONNECTED) {
-            Serial.printf("⚠️ MQTT offline — %s\n", why);
-            enqueueMqttStatus(false);
-        }
-        mqttOnline        = false;
-        dState.mqttOnline = false;
-        notified          = false;
-    };
-
     for (;;) {
         uint32_t now = millis();
-        bool wifiUp = (WiFi.status() == WL_CONNECTED);
-        dState.wifiOnline = wifiUp;
 
-        if (now - lastRssiMs >= 2000UL) {
-            lastRssiMs = now;
-            dState.wifiRSSI = wifiUp ? WiFi.RSSI() : -100;
+        if (now - lastHandleMs >= 10) {
+            lastHandleMs = now;
+            modem.mqtt_handle();
         }
 
-        if (selfOtaBusy) {
-            if (mqtt.connected()) mqtt.disconnect();
-            goOffline("paused for gateway OTA");
-            state = WAIT_WIFI;
-            lastSuccessMs = now;
-            vTaskDelay(pdMS_TO_TICKS(100));
-            continue;
+        if (now - lastCsqMs >= 10000UL) {
+            lastCsqMs      = now;
+            dState.gsmRSSI = modem.getSignalQuality();
         }
 
-        if (state != CONNECTED && (now - lastSuccessMs) > NO_MQTT_RESTART_MS) {
-            Serial.println("🔄 No MQTT for too long — restarting gateway");
-            vTaskDelay(pdMS_TO_TICKS(200));
-            ESP.restart();
-        }
-
-        if (!wifiUp) {
-            if (state != WAIT_WIFI) {
-                goOffline("WiFi lost");
-                state = WAIT_WIFI;
+        if (state == CONNECTED) {
+            MqttPubReq req;
+            if (xQueueReceive(mqttPubQueue, &req, 0) == pdTRUE) {
+                if (modem.mqtt_publish(0, req.topic, req.payload, MQTT_QOS)) {
+                    diag.mqttPubOk++;
+                    failCount = 0;
+                    Serial.printf("✅ Published → [%s]: %s\n", req.topic, req.payload);
+                } else {
+                    diag.mqttPubFail++;
+                    Serial.println("❌ Publish failed — re-queuing");
+                    xQueueSendToFront(mqttPubQueue, &req, 0);
+                    if (++failCount >= MAX_MQTT_FAILURES) {
+                        failCount         = 0;
+                        notified          = false;
+                        state             = CONNECTING;
+                        mqttOnline        = false;
+                        dState.mqttOnline = false;
+                        modemMqttDisconnect();
+                        nextRetry         = now + 2000UL;
+                    }
+                }
             }
-            if (now - lastWifiTry >= WIFI_RETRY_MS) {
-                lastWifiTry = now;
-                diag.wifiReconnects++;
-                Serial.println("📶 WiFi down — reconnecting");
-                WiFi.disconnect();
-                WiFi.begin(WIFI_SSID, WIFI_PASS);
-            }
-            vTaskDelay(pdMS_TO_TICKS(100));
-            continue;
         }
 
         switch (state) {
-        case WAIT_WIFI:
-            Serial.printf("✅ WiFi connected | IP: %s  RSSI: %d dBm\n",
-                          WiFi.localIP().toString().c_str(), WiFi.RSSI());
-            if (!timeSynced) timeSynced = syncTime();
-            state      = CONNECTING;
-            nextRetry  = 0;
-            retryDelay = MQTT_RETRY_MIN_MS;
-            break;
-
         case CONNECTING:
-            if (now < nextRetry) break;
-            if (!timeSynced) timeSynced = syncTime();
+            if ((int32_t)(now - nextRetry) < 0) break;
+
+            if ((now - lastSuccessMs) > LTE_WATCHDOG_MS) {
+                diag.lteWatchdogFires++;
+                Serial.println("🔄 LTE watchdog — restarting modem");
+                modem.restart();
+                vTaskDelay(pdMS_TO_TICKS(5000));
+                modem.waitForNetwork(15000);
+                modem.gprsConnect(apn, gprsUser, gprsPass);
+                modem.NTPServerSync("pool.ntp.org", 20);
+                vTaskDelay(pdMS_TO_TICKS(1000));
+                modemMqttServiceStart();           // restart stopped the MQTT service
+                connFails     = 0;
+                lastSuccessMs = millis();
+                retryDelay    = MQTT_RETRY_MIN_MS;
+                nextRetry     = 0;
+                break;
+            }
+
             Serial.println("🔌 MQTT connecting...");
             if (mqttConnectOnce()) {
                 state             = CONNECTED;
                 retryDelay        = MQTT_RETRY_MIN_MS;
                 lastSuccessMs     = millis();
+                notified          = false;
                 failCount         = 0;
+                connFails         = 0;
+                linkMisses        = 0;
+                lastLinkChkMs     = millis();
                 mqttOnline        = true;
                 dState.mqttOnline = true;
                 diag.mqttReconnects++;
-                Serial.println("✅ MQTT connected");
+                Serial.printf("✅ MQTT connected (QoS %d, keepalive %d s)\n", MQTT_QOS, MQTT_KEEPALIVE_S);
             } else {
+                mqttOnline        = false;
+                dState.mqttOnline = false;
+                // Usually the data link itself went away: bring it back now
+                // instead of waiting for the 10-minute LTE watchdog.
+                if (++connFails >= 2 && !modem.isGprsConnected()) {
+                    Serial.println("📶 Data link down — reconnecting GPRS");
+                    modem.gprsConnect(apn, gprsUser, gprsPass);
+                    modemMqttServiceStart();
+                }
                 Serial.printf("❌ MQTT connect failed — retry in %lu s\n", retryDelay / 1000);
                 nextRetry  = millis() + retryDelay;
                 retryDelay = min(retryDelay * 2, (uint32_t)MQTT_RETRY_MAX_MS);
@@ -1452,12 +1498,22 @@ void mqttTask(void* param) {
             break;
 
         case CONNECTED:
-            mqtt.loop();
-
-            if (!mqtt.connected()) {
-                goOffline("connection dropped");
-                state     = CONNECTING;
-                nextRetry = millis() + retryDelay;
+            // Ask the modem every 2 s, not every 10 ms (that flooded the AT port
+            // while incoming messages were arriving). Two misses in a row = down.
+            if (now - lastLinkChkMs >= MQTT_LINK_CHECK_MS) {
+                lastLinkChkMs = now;
+                linkMisses = modem.mqtt_connected() ? 0 : (uint8_t)(linkMisses + 1);
+            }
+            if (linkMisses >= 2) {
+                linkMisses = 0;
+                Serial.println("⚠️ MQTT dropped — reconnecting in 2 s");
+                mqttOnline        = false;
+                dState.mqttOnline = false;
+                enqueueMqttStatus(false);
+                notified   = false;
+                state      = CONNECTING;
+                retryDelay = MQTT_RETRY_MIN_MS;
+                nextRetry  = now + 2000UL;
                 break;
             }
             if (!notified) {
@@ -1465,28 +1521,6 @@ void mqttTask(void* param) {
                 notified = true;
             }
             lastSuccessMs = now;
-
-            {
-                MqttPubReq req;
-                if (xQueueReceive(mqttPubQueue, &req, 0) == pdTRUE) {
-                    if (mqtt.publish(req.topic, req.payload)) {
-                        diag.mqttPubOk++;
-                        failCount = 0;
-                        Serial.printf("✅ Published → [%s]: %s\n", req.topic, req.payload);
-                    } else {
-                        diag.mqttPubFail++;
-                        Serial.println("❌ Publish failed — re-queuing");
-                        xQueueSendToFront(mqttPubQueue, &req, 0);
-                        if (++failCount >= MAX_MQTT_FAILURES) {
-                            failCount = 0;
-                            mqtt.disconnect();
-                            goOffline("repeated publish failures");
-                            state     = CONNECTING;
-                            nextRetry = millis() + retryDelay;
-                        }
-                    }
-                }
-            }
             break;
         }
 
@@ -1869,12 +1903,12 @@ int rssiToLoRaBars(int rssi) {
     return 0;
 }
 
-int rssiToWifiBars(int rssi) {
-    if (!dState.wifiOnline) return 0;
-    if (rssi >= -55) return 4;
-    if (rssi >= -65) return 3;
-    if (rssi >= -75) return 2;
-    if (rssi >= -85) return 1;
+int csqToGsmBars(int csq) {
+    if (csq == 99 || csq <= 0) return 0;
+    if (csq >= 20) return 4;
+    if (csq >= 15) return 3;
+    if (csq >= 10) return 2;
+    if (csq >=  5) return 1;
     return 0;
 }
 
@@ -1936,16 +1970,16 @@ void oledRender() {
     display.print("LoRa");
     oledDrawSignalBars(28, 0, rssiToLoRaBars(dState.loraRSSI));
 
-    display.setCursor(66, 0);
-    display.print("WiFi");
-    oledDrawSignalBars(96, 0, rssiToWifiBars(dState.wifiRSSI));
+    display.setCursor(72, 0);
+    display.print("GSM");
+    oledDrawSignalBars(96, 0, csqToGsmBars(dState.gsmRSSI));
 
     display.setCursor(0, 16);
     display.print("LORA:");
     display.print(dState.loraActive ? "OK" : "FAIL");
     display.setCursor(64, 16);
     display.print("MQTT:");
-    display.print(dState.mqttOnline ? "OK" : (dState.wifiOnline ? "--" : "NOWIFI"));
+    display.print(dState.mqttOnline ? "OK" : "--");
 
     display.setCursor(0, 28);
     display.print("CMD:");
@@ -1982,7 +2016,7 @@ void displayTask(void* param) {
 // =============================================================================
 
 void printDiagnostics() {
-    Serial.println("\n══════════ GATEWAY v8.1 (WiFi, hybrid unicast mesh) DIAGNOSTICS ══════════");
+    Serial.println("\n══════════ GATEWAY v8.1 (LTE, hybrid unicast mesh) DIAGNOSTICS ══════════");
     Serial.printf("  LoRa RX total:     %lu\n", diag.rxTotal);
     Serial.printf("  RX dest drops:     %lu\n", diag.rxDroppedDest);
     Serial.printf("  RX JSON drops:     %lu\n", diag.rxDroppedJson);
@@ -2002,11 +2036,10 @@ void printDiagnostics() {
     Serial.printf("  Route timeout (1 hop): %lu ms\n", (unsigned long)routeTimeoutMs(1));
     Serial.printf("  MQTT pub OK/fail:  %lu / %lu\n", diag.mqttPubOk, diag.mqttPubFail);
     Serial.printf("  MQTT reconnects:   %lu\n", diag.mqttReconnects);
-    Serial.printf("  WiFi reconnects:   %lu\n", diag.wifiReconnects);
+    Serial.printf("  LTE watchdogs:     %lu\n", diag.lteWatchdogFires);
     Serial.printf("  Radio reinits:     %lu\n", diag.radioReinits);
     Serial.printf("  LoRa RSSI:         %d dBm\n", dState.loraRSSI);
-    Serial.printf("  WiFi RSSI:         %d dBm (%s)\n", dState.wifiRSSI,
-                  dState.wifiOnline ? "connected" : "down");
+    Serial.printf("  GSM CSQ:           %d\n", dState.gsmRSSI);
     Serial.printf("  Free heap:         %u B\n", esp_get_free_heap_size());
     Serial.printf("  Stack HWM lora/mqtt/app/disp: %u / %u / %u / %u\n",
                   uxTaskGetStackHighWaterMark(loraTaskHandle),
@@ -2029,8 +2062,9 @@ void printDiagnostics() {
 // =============================================================================
 
 void setup() {
-    Serial.begin(115200);
-    delay(1000);
+    SerialMon.begin(115200);
+    SerialAT.begin(115200, SERIAL_8N1, MODEM_RX, MODEM_TX);
+    delay(2000);
 
     Wire.begin(OLED_SDA, OLED_SCL);
     if (display.begin(SSD1306_SWITCHCAPVCC, OLED_ADDR)) {
@@ -2041,7 +2075,7 @@ void setup() {
         display.setCursor(20, 20);
         display.println("AgriInverse GW");
         display.setCursor(8, 35);
-        display.println("RadioHead WiFi mesh");
+        display.println("RadioHead LTE hybrid");
         display.display();
         Serial.println("✅ OLED ready");
     } else {
@@ -2088,7 +2122,7 @@ void setup() {
     xTaskCreatePinnedToCore(displayTask, "Display", 4096,  NULL, 1, &displayTaskHandle, 1);
     xTaskCreatePinnedToCore(otaTask,     "OTA",     8192,  NULL, 1, &otaTaskHandle,     1);
 
-    Serial.println("✅ AgriInverse RadioHead gateway (WiFi, unicast mesh) started");
+    Serial.println("✅ AgriInverse RadioHead gateway (LTE, unicast mesh) started");
     vTaskSuspend(NULL);
 }
 
