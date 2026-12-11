@@ -57,9 +57,9 @@ RadioHeadCompat LoRa(LORA_SS, LORA_DIO0);
 //  SECTION 2 — NODE IDENTITY  (EDIT THESE PER PHYSICAL NODE)
 // =============================================================================
 
-#define NODE_ID  2   // Unique LoRa address of this valve node (1..15)
+#define NODE_ID  3   // Unique LoRa address of this valve node (1..15)
 #define MY_VID   NODE_ID
-#define MY_DID   "DId2"
+#define MY_DID   "DId3"
 #define MY_FID   "cmswv2gnx001342b0b6bj1bwd"
 #define MY_BID   "cmswv2i62001742b00omppsyk"
 #define MY_UID   "66"
