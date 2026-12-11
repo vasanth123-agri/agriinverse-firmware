@@ -1,50 +1,66 @@
 // =============================================================================
-//  AgriInverse — ESP32 LoRa/WiFi Gateway  v6.1  (smart mesh, same formats)
+//  AgriInverse — ESP32 LoRa/WiFi Gateway  v8.1-WiFi
+//  (hybrid unicast mesh + listen-before-talk)
 //
-//  Works with valve node v4.6 (also talks to v4.5 nodes — packets unchanged).
+//  Works with valve node v4.7 (same file set). NOT compiled/tested on hardware.
 //
-//  NO FORMAT CHANGES. LoRa command / OTA packets and the relay_ack, no_ack,
-//  ota_ack, ota_no_ack and power messages to AWS are byte-for-byte the same
-//  fields as v6.0.
+//  v8.1 FIXES
+//   1. No more reboots: AgriLoRaRadio.h (v2 of RadioHeadCompat) polls the SX1278 from loraTask
+//      only. RadioHead's DIO0 interrupt (SPI inside an ISR, on another core
+//      than loraTask) is gone. Keep AgriLoRaRadio.h next to this file.
+//   2. Motor node works again: it runs Arduino-LoRa, so packets to 0xD2 / 0xD1
+//      are sent WITHOUT RadioHead's 4-byte header, and its replies (no header)
+//      are accepted. Valve nodes still get the RadioHead header as before.
+//   3. First-hop link-ACK timer starts when the packet actually leaves the
+//      radio (listen-before-talk can hold it up to 1.5 s), so a busy channel no
+//      longer causes false "first hop dead" route switches.
+//   4. Mesh TX queue 4 -> 8 (link-ACKs were dropped when it filled).
+//   5. Diagnostics: LoRa TX failures and CRC errors.
+//   6. MQTT QoS 1 (AWS IoT supports QoS 0 and 1) + duplicate-delivery filter.
+//   7. WiFi: PubSubClient publishes QoS 0 only; subscriptions use QoS 1.
+//   8. Persistent MQTT session (cleanSession = false): commands sent while the
+//      gateway is offline are queued by AWS and delivered when it reconnects.
 //
-//  CHANGES FROM v6.0  (behaviour only)
-//  -----------------------------------
-//  1. One valve-mesh transaction at a time. Valve commands, valve OTA and
-//     motor OTA (all sent to 0xD1) go into a job queue. The next job starts
-//     only after the current one is acked or has used its 3 attempts, so the
-//     gateway never has two commands and their relays on the air together.
-//     Before: one pending slot per VId, so a second command for the same
-//     node overwrote the first and its ack was lost — fixed by the queue.
-//  2. Fixed-address traffic (motor commands, MQTT status to the motor node)
-//     waits until no mesh transaction is in flight.
-//  3. Retry timeout computed from the hop count (≈22 s at hop 6, never
-//     below 12 s) instead of a fixed 90 s. A dead node now costs ≈1 min
-//     instead of 4.5 min. Retries still reuse the same msgId, so the valve
-//     never moves twice. Valve nodes v4.6 forget a msgId after 10 s, so
-//     they relay the retry.
-//  4. Valve OTA: node v4.6 sends ota_ack "ok" (detail "accepted — node is
-//     flashing") before downloading; a later "fail" ota_ack is still
-//     published as ota_no_ack, even after the job has finished.
-//  5. OTA packets longer than 237 B are refused (a relay adds "via" and
-//     would push them past the 253 B LoRa limit).
-//  6. FIX: MQTT publish buffer 256 → 384 B. A relay_ack with full FId/BId and
-//     battery fields was being cut off.
-//  7. OLED retry line: "V9 TRY 2/3 14s +3"  (+3 = jobs waiting).
-//  8. App resends (every 2 min until answered): a repeat of a command that is
-//     still queued or in flight (same VId + valve + command, or OTA for the
-//     same target) is ignored, and the original job sends the one relay_ack
-//     or no_ack. In v6.0 each resend overwrote the pending slot and reset
-//     its retry counter, so with a 2-min resend the 3rd attempt (at 3 min)
-//     was never reached and no_ack was never published.
-//     Full cycle is now ≈67 s at hop 6, so the answer normally arrives before
-//     the app's 2-min resend; the filter covers a busy queue.
+//  ADDRESSING: every LoRa packet is [dest][src][JSON] and dest is always ONE
+//  address — valve 1..15 or gateway 0xBB. Nothing is broadcast to the valves.
+//  (Only motor OTA still uses 0xD1, because the motor firmware is unchanged.)
+//
+//  ROUTE ESCALATION PER COMMAND (one job at a time, same msgId every attempt)
+//    0. dynamic route (learned from valve route adverts)  <- HYBRID
+//    1. static path 1, 2, 3  (STATIC_ROUTES table, SECTION 9b — EDIT IT)
+//    2. direct [VId]         (used when a node has no static row)
+//    3. same route again     (plain retry, covers a lost packet)
+//  If the first hop does not link-ack, the gateway switches to the next route
+//  immediately. After MESH_ATTEMPTS attempts a no_ack is published.
+//
+//  MULTI-TARGET:  MQTT "device/cmd" may carry  "VIds":[1,3,7]  instead of "VId".
+//  It is split into one independent routed job per valve; each publishes its
+//  own relay_ack or no_ack.
+//
+//  COLLISION AVOIDANCE: listen-before-talk on every gateway TX (non-blocking,
+//  RSSI based); one transaction at a time.
+//
+//  MQTT/AWS message formats are unchanged (relay_ack, no_ack, ota_ack,
+//  ota_no_ack, power).
+//
+//  NETWORK: WiFi + PubSubClient (same WiFi/MQTT task as gateway v6.1).
+//  Gateway self-OTA downloads over the same WiFi; MQTT is paused meanwhile.
 //
 //  Required library: PubSubClient. Set WIFI_SSID / WIFI_PASS in SECTION 3.
+//
+//  OLED LAYOUT (128×64, SSD1306):
+//  ┌──────────────────────────────┐
+//  │ LoRa [▂▄▆█]   WiFi [▂▄▆█]    │
+//  │ LORA:OK  MQTT:OK             │
+//  │ CMD:V7 A open                │
+//  │ V7 TRY 2/4 14s +2            │
+//  │ ERR:--           -82dBm      │
+//  └──────────────────────────────┘
 // =============================================================================
 
 #include <ArduinoJson.h>
 #include <SPI.h>
-#include <LoRa.h>
+#include "AgriLoRaRadio.h"     // v2 polling driver (replaces RadioHeadCompat.h), no interrupts
 #include <Wire.h>
 #include <Adafruit_GFX.h>
 #include <Adafruit_SSD1306.h>
@@ -73,8 +89,11 @@
 #define LORA_DIO0    26
 #define LORA_FREQ    433E6
 
+RadioHeadCompat LoRa(LORA_SS, LORA_DIO0);
+
 #define NODE3_ID     0xBB   // this gateway
 #define NODE6_ID     0xD2   // Motor relay node
+#define MOTOR_USES_RADIOHEAD 0   // 0 = motor firmware uses Arduino-LoRa (LoRa.h)
 
 // =============================================================================
 //  SECTION 2 — OLED
@@ -109,12 +128,16 @@ const char publish_ota_topic[]   = "relay/ota_ack";
 
 #define MQTT_BUFFER_SIZE    1024
 #define MQTT_KEEPALIVE_S    60
+#define MQTT_SUB_QOS        1        // PubSubClient: subscribe QoS 0/1, publish QoS 0 only
+#define MQTT_CLEAN_SESSION  false    // false = persistent session: AWS keeps QoS 1 commands
+                                     // published while the gateway was offline and
+                                     // delivers them on reconnect
 #define WIFI_RETRY_MS       15000UL
 #define NO_MQTT_RESTART_MS  (10UL * 60 * 1000)
 #define NTP_WAIT_MS         20000UL
 
 // =============================================================================
-//  SECTION 4 — LoRa RF + MESH PARAMETERS  (timing must match valve node v4.6)
+//  SECTION 4 — LoRa RF + MESH PARAMETERS  (must match valve node v4.7)
 // =============================================================================
 
 #define LORA_SF        7
@@ -123,24 +146,33 @@ const char publish_ota_topic[]   = "relay/ota_ack";
 #define LORA_SYNCWORD  0xAB
 #define LORA_TXPOWER   20
 #define LORA_PREAMBLE  8
-#define LORA_MAX_BODY  253
+#define LORA_MAX_BODY  249
 #define RELAY_HEADROOM 16
 
-#define BROADCAST_ID    0xD1     // all valve-mesh traffic
+#define BROADCAST_ID    0xD1     // MOTOR OTA ONLY (motor firmware unchanged). Valve traffic is always unicast
 #define MAX_VALVES      15
 #define MOTOR_MESH_VID  0
 
-// Hop budget put in every command (same field as before). Lower it to
-// (relays your farthest node needs) + 1 for less traffic and faster retries.
-#define MESH_HOP_COUNT  6
+// Hop budget put in every routed command (same field as before).
+#define MESH_HOP_COUNT  15
 
-#define MESH_ATTEMPTS        3
-#define FLOOD_LEVEL_MS       1550   // node: FLOOD_SLOTS × FLOOD_SLOT_MS + jitter
-#define ACK_PRE_DELAY_MS     1500   // node: ACK_PRE_DELAY_MS
-#define NODE_WORK_MS         900    // safe delay + pulse + tail + battery read
+#define MESH_ATTEMPTS        3       // route attempts per command
+#define NODE_WORK_MS         900     // safe delay + pulse + tail + battery read
 #define MESH_MARGIN_MS       1500
-#define MESH_MIN_TIMEOUT_MS  12000  // > node duplicate window (10 s)
-#define MESH_GUARD_MS        1500   // quiet time between jobs
+#define MESH_MIN_TIMEOUT_MS  12000
+#define MESH_GUARD_MS        1500    // quiet time between jobs
+
+// ---- Routing switches ----
+#define USE_DYNAMIC_ROUTES   1       // hybrid: learned routes first, then static, then direct
+#define BEACON_MS            5000UL  // one unicast beacon per period, rotating over valves 1..15
+#define MOTOR_OTA_TIMEOUT_MS 13000UL // motor OTA is fire-and-wait on a fixed address
+#define HOP_BUDGET_MS        1200    // per-hop time budget for routed packets
+#define HOP_FAIL_RECOVERY_MS 4000    // mid-path hop retries by a node
+#define HOP_ACK_MS           1200    // wait for first-hop link-ACK after the packet left the radio
+
+// ---- Listen-before-talk (gateway TX) ----
+#define CH_BUSY_RSSI_DBM     -100    // RSSI above this = channel busy (tune to your noise floor)
+#define LBT_MAX_WAIT_MS      1500
 
 // =============================================================================
 //  SECTION 5 — QUEUE DEPTHS & TIMEOUTS
@@ -149,7 +181,7 @@ const char publish_ota_topic[]   = "relay/ota_ack";
 #define RX_QUEUE_DEPTH       16
 #define TX_HI_QUEUE_DEPTH    8
 #define TX_LO_QUEUE_DEPTH    16
-#define MESH_TX_QUEUE_DEPTH  4
+#define MESH_TX_QUEUE_DEPTH  8
 #define MESH_JOB_QUEUE_DEPTH 24
 #define MQTT_PUB_QUEUE_DEPTH 8
 
@@ -196,7 +228,6 @@ struct MqttPubReq {
     char payload[384];
 };
 
-// Motor commands keep the single-slot model.
 struct PendingCmd {
     bool     active      = false;
     uint8_t  destNode    = 0;
@@ -209,32 +240,27 @@ struct PendingCmd {
     char     ackJson[384]= {};
 };
 
-// One job on the 0xD1 mesh. The packet is built once (same JSON as v6.0)
-// and the same bytes are sent on every attempt.
 enum MeshKind : uint8_t { MK_CMD = 0, MK_OTA = 1 };
 struct MeshJob {
     uint8_t  kind;
     uint8_t  vId;            // 1..15, or 0 with motorMesh for motor OTA
     bool     motorMesh;
     uint32_t msgId;
-    char     deviceId[32];   // CMD: "device" from AWS; OTA: UId
-    char     valve[4];       // normalised, for relay_ack
+    char     deviceId[32];
+    char     valve[4];
     char     cmd[8];
-    char     nodeType[24];   // OTA: "valve node" / "motor node"
+    char     nodeType[24];
     uint16_t payloadLen;
     char     payload[256];
 };
 
-// Identity of a queued / in-flight job, used to ignore the app's resends.
-// Defined here (not next to its functions) so Arduino's auto-generated
-// function prototypes can see it.
 struct JobKey {
-    bool    used;
-    uint8_t kind;
-    uint8_t vId;
-    bool    motorMesh;
-    char    valve[4];
-    char    cmd[8];
+    bool     used;
+    uint8_t  kind;
+    uint8_t  vId;
+    bool     motorMesh;
+    char     valve[4];
+    char     cmd[8];
 };
 
 struct MeshTxn {
@@ -242,6 +268,13 @@ struct MeshTxn {
     MeshJob  job;
     uint8_t  attempt  = 0;
     uint32_t deadline = 0;
+    bool     hopAcked = false;
+    uint8_t  hopRetries = 0;
+    uint32_t hopAckDeadline = 0;
+    uint8_t  option   = 0;               // next route option to try
+    uint8_t  lastPath[15] = {};
+    uint8_t  lastLen  = 0;
+    LoRaTxPacket lastPkt;                // exact bytes last sent
 };
 
 struct SelfOtaJob {
@@ -266,7 +299,7 @@ struct DisplayState {
 static volatile DisplayState dState;
 
 // =============================================================================
-//  SECTION 9 — RTOS OBJECTS
+//  SECTION 9 — RTOS OBJECTS & MESH STATE
 // =============================================================================
 
 static QueueHandle_t  rxQueue;
@@ -287,8 +320,45 @@ static TaskHandle_t   otaTaskHandle     = nullptr;
 static PendingCmd pendingCmd[2];
 
 static MeshTxn  meshTxn;
+
+static uint8_t  meshParent[256] = {};
+static uint8_t  meshBackupParent[256] = {};
+static uint8_t  meshCost[256] = {};
+static uint32_t meshRouteSeq[256] = {};
+static uint32_t meshRouteBoot[256] = {};
+static uint32_t meshRouteSeen[256] = {};
+static uint32_t gatewayBeaconSeq = 0;
+static uint32_t lastGatewayBeacon = 0;
+#define ROUTE_STALE_MS 60000UL
+#define ROUTE_MAX_HOPS 15
 static volatile bool meshBusy = false;   // gates fixed-address LoRa TX
+static volatile uint32_t meshTxDoneMs = 0;  // when the last meshTxQueue packet left the radio
 static uint32_t meshNextFree  = 0;
+
+// =============================================================================
+//  SECTION 9b — STATIC ROUTE TABLE   *** EDIT FOR YOUR REAL TOPOLOGY ***
+//
+//  STATIC_ROUTES[vId][alt] = { hopCount, { firstHop, ..., vId } }
+//  The gateway is implicit at the start. The LAST entry must be the target.
+//  Up to 3 alternatives per node, tried in order after the dynamic route.
+//  Unlisted entries (len 0) are skipped. Make alternatives node-disjoint
+//  where possible so one dead node cannot break all of them.
+//
+//  EXAMPLE below (replace!):  V1, V2 hear the gateway directly.
+//    V3 is behind V2 (alt: behind V1);  V4 is behind V3.
+// =============================================================================
+
+#define MAX_STATIC_ALTS 3
+struct StaticRoute { uint8_t len; uint8_t hop[ROUTE_MAX_HOPS]; };
+
+static const StaticRoute STATIC_ROUTES[MAX_VALVES + 1][MAX_STATIC_ALTS] = {
+  /* 0 */ { {0,{0}}, {0,{0}}, {0,{0}} },
+  /* 1 */ { {1,{1}},        {2,{2,1}},     {0,{0}} },
+  /* 2 */ { {1,{2}},        {2,{1,2}},     {0,{0}} },
+  /* 3 */ { {2,{2,3}},      {2,{1,3}},     {3,{1,2,3}} },
+  /* 4 */ { {3,{2,3,4}},    {3,{1,3,4}},   {0,{0}} },
+  // 5..15: add your own rows; missing rows are zero-filled (= no static route)
+};
 
 // =============================================================================
 //  SECTION 10 — SHARED STATE
@@ -324,6 +394,8 @@ struct Diag {
     uint32_t cmdNoAck;
     uint32_t meshJobsDropped;
     uint32_t meshRepeatsIgnored;
+    uint32_t lbtDeferrals;
+    uint32_t txFailed;
 };
 static Diag diag = {};
 
@@ -439,18 +511,37 @@ bool queueMqttDoc(const char* topic, JsonDocument& doc, const char* what) {
 
 // =============================================================================
 //  SECTION 15 — SINGLE LoRa TASK  (Core 0, pri 3)
-//  Mesh packets go out at once; fixed-address packets wait for an idle mesh.
+//  Mesh packets go out first; fixed-address packets wait for an idle mesh.
+//  Every transmission is gated by a NON-BLOCKING listen-before-talk: while the
+//  channel is busy the task keeps receiving, then transmits once it is clear
+//  (or after LBT_MAX_WAIT_MS, so nothing starves).
 // =============================================================================
 
+static bool channelBusy() { return LoRa.isChannelActive(); } // RadioHead CAD
+
+static bool txAllowed() {
+    static uint32_t busySince = 0;
+    if (!channelBusy()) { busySince = 0; return true; }
+    uint32_t now = millis();
+    if (!busySince) { busySince = now ? now : 1; diag.lbtDeferrals++; return false; }
+    if (now - busySince >= LBT_MAX_WAIT_MS) { busySince = 0; return true; }
+    return false;
+}
+
 static void loraDoTx(LoRaTxPacket& pkt) {
+    LoRa.idle();
     LoRa.beginPacket();
     LoRa.write(pkt.dest);
     LoRa.write(pkt.src);
     LoRa.write(pkt.buf, pkt.len);
-    LoRa.endPacket();
-    diag.txSent++;
-    Serial.printf("📡 LoRa TX → dest:0x%02X  src:0x%02X  len:%u\n",
-                  pkt.dest, pkt.src, pkt.len);
+    if (LoRa.endPacket()) {
+        diag.txSent++;
+        Serial.printf("📡 LoRa TX → dest:0x%02X  src:0x%02X  len:%u\n",
+                      pkt.dest, pkt.src, pkt.len);
+    } else {
+        diag.txFailed++;
+        Serial.printf("⚠️ LoRa TX failed → dest:0x%02X len:%u\n", pkt.dest, pkt.len);
+    }
     LoRa.receive();
 }
 
@@ -462,11 +553,16 @@ void loraTask(void* param) {
     uint32_t lastWatchdog = millis();
 
     for (;;) {
-        LoRaTxPacket pkt;
-        if (xQueueReceive(meshTxQueue, &pkt, 0) == pdTRUE) { loraDoTx(pkt); continue; }
-        if (!meshBusy) {
-            if (xQueueReceive(txHiQueue, &pkt, 0) == pdTRUE) { loraDoTx(pkt); continue; }
-            if (xQueueReceive(txLoQueue, &pkt, 0) == pdTRUE) { loraDoTx(pkt); continue; }
+        bool haveMesh  = uxQueueMessagesWaiting(meshTxQueue) > 0;
+        bool haveFixed = !meshBusy && (uxQueueMessagesWaiting(txHiQueue) > 0 ||
+                                       uxQueueMessagesWaiting(txLoQueue) > 0);
+        if ((haveMesh || haveFixed) && txAllowed()) {
+            LoRaTxPacket pkt;
+            if (xQueueReceive(meshTxQueue, &pkt, 0) == pdTRUE) { loraDoTx(pkt); meshTxDoneMs = millis(); continue; }
+            if (!meshBusy) {
+                if (xQueueReceive(txHiQueue, &pkt, 0) == pdTRUE) { loraDoTx(pkt); continue; }
+                if (xQueueReceive(txLoQueue, &pkt, 0) == pdTRUE) { loraDoTx(pkt); continue; }
+            }
         }
 
         int packetSize = LoRa.parsePacket();
@@ -546,24 +642,21 @@ bool enqueueTxHiJson(uint8_t dest, uint8_t src, JsonDocument& doc) {
 //  SECTION 17 — MESH JOB ENGINE  (runs on appTask, one job at a time)
 // =============================================================================
 
-uint32_t meshTimeoutMs() {
-    uint32_t t = 2UL * MESH_HOP_COUNT * FLOOD_LEVEL_MS + NODE_WORK_MS
-               + ACK_PRE_DELAY_MS + MESH_MARGIN_MS;
+uint32_t routeTimeoutMs(uint8_t hops) {
+    uint32_t t = 2UL * hops * HOP_BUDGET_MS + NODE_WORK_MS + HOP_FAIL_RECOVERY_MS + MESH_MARGIN_MS;
     return t < MESH_MIN_TIMEOUT_MS ? MESH_MIN_TIMEOUT_MS : t;
 }
-
 // ---- Repeat filter -----------------------------------------------------------
 // The app resends a command every 2 min until it gets an answer. A repeat of a
 // job that is still queued or in flight is ignored; the original job sends the
-// one relay_ack / no_ack (or ota_ack / ota_no_ack) the app is waiting for.
-// A different command for the same valve (open after close) is still queued.
+// one relay_ack / no_ack the app is waiting for.
 
-static JobKey            jobKeys[MESH_JOB_QUEUE_DEPTH + 1];   // queued + in flight
+static JobKey            jobKeys[MESH_JOB_QUEUE_DEPTH + 1];
 static SemaphoreHandle_t jobKeyMutex = nullptr;
 
 static bool jobKeyMatches(const JobKey& k, const MeshJob& j) {
     if (!k.used || k.kind != j.kind || k.vId != j.vId || k.motorMesh != j.motorMesh) return false;
-    if (j.kind == MK_OTA) return true;                       // one OTA per target at a time
+    if (j.kind == MK_OTA) return true;
     return strcmp(k.valve, j.valve) == 0 && strcmp(k.cmd, j.cmd) == 0;
 }
 
@@ -598,7 +691,6 @@ static void releaseJobKey(const MeshJob& j) {
     xSemaphoreGive(jobKeyMutex);
 }
 
-// Returns false only if the job could not be queued (queue full).
 bool queueMeshJob(const MeshJob& j) {
     int claim = claimJobKey(j);
     if (claim == 0) {
@@ -622,31 +714,175 @@ bool queueMeshJob(const MeshJob& j) {
 }
 
 void meshFinish() {
-    releaseJobKey(meshTxn.job);       // a later resend is a new command again
+    releaseJobKey(meshTxn.job);
     meshTxn.active = false;
     meshBusy       = false;
     meshNextFree   = millis() + MESH_GUARD_MS;
 }
 
-void meshTransmit() {
-    MeshJob& j = meshTxn.job;
-    LoRaTxPacket pkt;
-    pkt.dest = BROADCAST_ID;
-    pkt.src  = NODE3_ID;
-    pkt.len  = j.payloadLen;
-    memcpy(pkt.buf, j.payload, j.payloadLen);
-    if (xQueueSend(meshTxQueue, &pkt, pdMS_TO_TICKS(50)) != pdTRUE)
-        Serial.println("⚠️ meshTxQueue full — attempt not sent");
+// ---- Dynamic route (from node advertisements) ----
+static bool buildReverseRoute(uint8_t current, bool *visited, uint8_t *reversePath,
+                              uint8_t &count, uint32_t now) {
+    if (current==NODE3_ID) return true;
+    if (current==0 || count>=ROUTE_MAX_HOPS || visited[current] ||
+        meshRouteSeen[current]==0 || now-meshRouteSeen[current]>ROUTE_STALE_MS)
+        return false;
 
-    uint32_t to = meshTimeoutMs();
-    meshTxn.deadline = millis() + to;
-    Serial.printf("📡 [Attempt %u/%d] %s → %s%u msgId:%lu — timeout %lu s\n",
-                  meshTxn.attempt, MESH_ATTEMPTS, j.kind == MK_OTA ? "OTA" : "VALVE CMD",
-                  j.motorMesh ? "MOTOR " : "VId:", j.vId, (unsigned long)j.msgId,
-                  (unsigned long)(to / 1000));
+    visited[current]=true;
+    reversePath[count++]=current;
+    const uint8_t candidates[2] = { meshParent[current], meshBackupParent[current] };
+    for (uint8_t k=0; k<2; ++k) {
+        uint8_t parent=candidates[k];
+        if (!parent || parent==current) continue;
+        uint8_t savedCount=count;
+        if (buildReverseRoute(parent,visited,reversePath,count,now)) return true;
+        count=savedCount;
+    }
+    visited[current]=false;
+    return false;
 }
 
-// Same no_ack / ota_no_ack messages as v6.0.
+bool buildMeshPath(uint8_t target, uint8_t *path, uint8_t &pathLen) {
+    uint8_t reversePath[ROUTE_MAX_HOPS];
+    bool visited[256] = {};
+    uint8_t count=0;
+    if (!buildReverseRoute(target,visited,reversePath,count,millis()) || !count)
+        return false;
+    pathLen=count;
+    for (uint8_t i=0;i<count;i++) path[i]=reversePath[count-1-i];
+    return true;
+}
+
+void handleRouteAdvertisement(DynamicJsonDocument &doc, int rssi) {
+    uint8_t origin=doc["originId"]|0;
+    uint8_t parent=doc["parentId"]|0;
+    uint8_t backup=doc["backupId"]|0;
+    uint8_t cost=doc["cost"]|255;
+    uint32_t seq=doc["seq"]|0;
+    uint32_t boot=doc["bootId"]|0;
+    if (origin<1 || origin>MAX_VALVES || origin==NODE3_ID || parent==0 || parent==origin || cost>ROUTE_MAX_HOPS || seq==0 || boot==0)
+        return;
+    if (meshRouteBoot[origin]==boot && meshRouteSeq[origin] &&
+        (int32_t)(seq-meshRouteSeq[origin])<=0) return;
+    meshRouteBoot[origin]=boot;
+    meshRouteSeq[origin]=seq;
+    meshParent[origin]=parent;
+    meshBackupParent[origin]=backup;
+    meshCost[origin]=cost;
+    meshRouteSeen[origin]=millis();
+    Serial.printf("[ROUTE] VId:%u parent:%u cost:%u RSSI:%d\n",origin,parent,cost,rssi);
+}
+
+static uint8_t  beaconNext = 1;
+// Unicast to ONE valve per call (rotating). Every valve in range overhears it and
+// learns "gateway = neighbour, cost 0", so no broadcast is needed.
+void sendGatewayBeacon() {
+    StaticJsonDocument<128> doc;
+    doc["type"]="beacon"; doc["UId"]=DEVICE_ID; doc["root"]=NODE3_ID;
+    doc["cost"]=0; doc["seq"]=++gatewayBeaconSeq;
+    char buf[128];
+    uint16_t n=(uint16_t)serializeJson(doc,buf,sizeof(buf));
+    enqueueTxLo(beaconNext,NODE3_ID,(const uint8_t*)buf,n);
+    beaconNext = (beaconNext >= MAX_VALVES) ? 1 : beaconNext + 1;
+}
+
+// ---- Static routes + route selection ----
+enum { OPT_DYNAMIC = 0, OPT_DIRECT = 4 };   // 1..3 = static path 0..2, 4 = direct [vId]
+
+static bool getStaticPath(uint8_t vId, uint8_t idx, uint8_t* path, uint8_t& len) {
+    if (vId < 1 || vId > MAX_VALVES || idx >= MAX_STATIC_ALTS) return false;
+    const StaticRoute& r = STATIC_ROUTES[vId][idx];
+    if (!r.len || r.len > ROUTE_MAX_HOPS) return false;
+    memcpy(path, r.hop, r.len); len = r.len;
+    return true;
+}
+
+// Picks the next untried, different route. With allowReuse it falls back to
+// re-sending on the last route (plain retry). Returns false when nothing is left.
+static bool selectRoute(MeshTxn& x, uint8_t* path, uint8_t& len, bool allowReuse) {
+    const MeshJob& j = x.job;
+    while (x.option <= OPT_DIRECT) {
+        uint8_t o = x.option++;
+        bool ok;
+        if (o == OPT_DYNAMIC)     ok = USE_DYNAMIC_ROUTES && buildMeshPath(j.vId, path, len);
+        else if (o == OPT_DIRECT) { path[0] = j.vId; len = 1; ok = (j.vId >= 1 && j.vId <= MAX_VALVES); }
+        else                      ok = getStaticPath(j.vId, o - 1, path, len);
+        if (!ok) continue;
+        if (len == x.lastLen && memcmp(path, x.lastPath, len) == 0) continue;   // same as last
+        memcpy(x.lastPath, path, len); x.lastLen = len;
+        Serial.printf("[ROUTE] VId:%u option %u, %u hops\n", j.vId, o, len);
+        return true;
+    }
+    if (allowReuse && x.lastLen) {
+        memcpy(path, x.lastPath, x.lastLen); len = x.lastLen;
+        Serial.printf("[ROUTE] VId:%u retrying same route, %u hops\n", j.vId, len);
+        return true;
+    }
+    return false;
+}
+
+static void meshSendLast() {
+    if (xQueueSend(meshTxQueue, &meshTxn.lastPkt, pdMS_TO_TICKS(50)) != pdTRUE)
+        Serial.println("⚠️ meshTxQueue full — not sent");
+}
+
+void meshTransmit(bool allowReuse = true) {
+    MeshJob& j = meshTxn.job;
+
+    if (j.motorMesh) {                       // motor OTA: separate fixed-address device
+        LoRaTxPacket motorPkt;
+        motorPkt.dest = BROADCAST_ID; motorPkt.src = NODE3_ID;   // 0xD1: motor firmware unchanged
+        motorPkt.len = j.payloadLen; memcpy(motorPkt.buf, j.payload, j.payloadLen);
+        if (xQueueSend(meshTxQueue, &motorPkt, pdMS_TO_TICKS(50)) != pdTRUE)
+            Serial.println("[MESH] Motor OTA TX queue full");
+        meshTxn.hopAcked = true;
+        meshTxn.deadline = millis() + MOTOR_OTA_TIMEOUT_MS;
+        return;
+    }
+
+    uint8_t path[ROUTE_MAX_HOPS]; uint8_t pathLen = 0;
+    if (!selectRoute(meshTxn, path, pathLen, allowReuse)) {
+        Serial.printf("[ROUTE] No further route to VId:%u\n", j.vId);
+        meshTxn.hopAcked = true; meshTxn.deadline = millis() + 1000UL;
+        return;
+    }
+
+    StaticJsonDocument<768> doc;
+    if (deserializeJson(doc, j.payload, j.payloadLen) != DeserializationError::Ok) {
+        Serial.println("[MESH] Stored job JSON parse failed");
+        meshTxn.hopAcked = true; meshTxn.deadline = millis() + 1000UL;
+        return;
+    }
+
+    LoRaTxPacket& pkt = meshTxn.lastPkt;
+    JsonArray p = doc.createNestedArray("path");
+    for (uint8_t i = 0; i < pathLen; i++) p.add(path[i]);
+    doc["pathIndex"] = 0;
+    pkt.dest = path[0];                      // unicast to the first hop
+
+    char out[256];
+    size_t n = serializeJson(doc, out, sizeof(out));
+    if (n == 0 || n > LORA_MAX_BODY) {
+        Serial.printf("[MESH] Packet %u B exceeds LoRa payload limit\n", (unsigned)n);
+        meshTxn.hopAcked = true; meshTxn.deadline = millis() + 1000UL;
+        return;
+    }
+    pkt.src = NODE3_ID; pkt.len = (uint16_t)n; memcpy(pkt.buf, out, n);
+
+    meshBusy = true;
+    meshSendLast();
+
+    meshTxn.hopAcked = false;
+    meshTxn.hopAckDeadline = millis() + HOP_ACK_MS;
+    uint32_t to = routeTimeoutMs(pathLen);
+    meshTxn.deadline = millis() + to;
+    Serial.printf("📡 [Attempt %u/%d] %s %s → VId:%u via 0x%02X msgId:%lu timeout:%lus\n",
+                  meshTxn.attempt, MESH_ATTEMPTS,
+                  j.kind == MK_OTA ? "OTA" : "CMD", j.valve, j.vId, pkt.dest,
+                  (unsigned long)j.msgId, (unsigned long)(to / 1000));
+}
+
+// no_ack / ota_no_ack messages.
 void meshFail() {
     MeshJob& j = meshTxn.job;
     char res[22];
@@ -657,15 +893,15 @@ void meshFail() {
         doc["VId"]      = j.vId;
         doc["device"]   = j.deviceId;
         doc["actuator"] = "valve";
-        doc["attempts"] = CMD_MAX_RETRIES + 1;
+        doc["attempts"] = MESH_ATTEMPTS;
         Serial.printf("❌ NO ACK — VId:%u (%s) after %d attempts\n", j.vId, j.deviceId, MESH_ATTEMPTS);
         queueMqttDoc(publish_topic, doc, "no_ack");
         diag.cmdNoAck++;
         setError(ERR_NO_ACK);
         snprintf(res, sizeof(res), "V%u NO ACK", j.vId);
     } else {
-        Serial.printf("❌ OTA — all 3 attempts exhausted for %s\n", j.deviceId);
-        publishOtaAck(false, j.deviceId, j.nodeType, "no ack after 3 attempts");
+        Serial.printf("❌ OTA — all attempts exhausted for %s\n", j.deviceId);
+        publishOtaAck(false, j.deviceId, j.nodeType, "no ack after all attempts");
         if (j.motorMesh) snprintf(res, sizeof(res), "MOTOR OTA NO ACK");
         else             snprintf(res, sizeof(res), "OTA%u NO ACK", j.vId);
     }
@@ -680,36 +916,54 @@ void meshTick() {
         if ((int32_t)(now - meshNextFree) < 0) return;
         MeshJob job;
         if (xQueueReceive(meshJobQueue, &job, 0) != pdTRUE) return;
-        meshTxn.active  = true;
-        meshTxn.job     = job;
-        meshTxn.attempt = 1;
-        meshBusy        = true;
+        meshTxn.active = true;  meshTxn.job = job;
+        meshTxn.attempt = 1;    meshTxn.option = 0;
+        meshTxn.lastLen = 0;
+        meshTxn.hopRetries = 0; meshTxn.hopAcked = false;
+        meshBusy = true;
 
         char cmdStr[32];
-        if (job.kind == MK_CMD)  snprintf(cmdStr, sizeof(cmdStr), "V%u %s %s", job.vId, job.valve, job.cmd);
+        if (job.kind == MK_CMD) {
+            snprintf(cmdStr, sizeof(cmdStr), "V%u %s %s", job.vId, job.valve, job.cmd);
+        }
         else if (job.motorMesh)  snprintf(cmdStr, sizeof(cmdStr), "Motor OTA");
         else                     snprintf(cmdStr, sizeof(cmdStr), "V%u OTA", job.vId);
         strlcpy((char*)dState.lastCmd, cmdStr, sizeof(dState.lastCmd));
         clearError();
-
         meshTransmit();
+        return;
+    }
+
+    // First hop silent: retry that link twice, then switch route at once.
+    // The wait is counted from when the packet actually left the radio.
+    if (!meshTxn.hopAcked && (int32_t)(meshTxDoneMs + HOP_ACK_MS - meshTxn.hopAckDeadline) > 0)
+        meshTxn.hopAckDeadline = meshTxDoneMs + HOP_ACK_MS;
+    if (!meshTxn.hopAcked && (int32_t)(now - meshTxn.hopAckDeadline) >= 0) {
+        if (meshTxn.hopRetries < 2) {
+            meshTxn.hopRetries++;
+            Serial.printf("[MESH] First-hop ACK missing; retry link %u/2\n", meshTxn.hopRetries);
+            meshSendLast();
+            meshTxn.hopAckDeadline = now + HOP_ACK_MS;
+            return;
+        }
+        Serial.println("[MESH] First hop dead — switching route now");
+        meshTxn.hopRetries = 0;
+        meshTransmit(false);                 // only a NEW route; otherwise wait for the next attempt
         return;
     }
 
     if ((int32_t)(now - meshTxn.deadline) < 0) return;
 
-    if (meshTxn.attempt >= MESH_ATTEMPTS) {
-        meshFail();
-        return;
-    }
+    if (meshTxn.attempt >= MESH_ATTEMPTS) { meshFail(); return; }
     meshTxn.attempt++;
+    meshTxn.hopRetries = 0;
     diag.cmdRetries++;
-    Serial.printf("🔁 Retry with the same msgId\n");
+    Serial.println("🔁 Retry with the same msgId");
     meshTransmit();
 }
 
 // =============================================================================
-//  SECTION 18 — COMMAND HELPERS  (packets identical to v6.0)
+//  SECTION 18 — COMMAND HELPERS
 // =============================================================================
 
 void enqueueValveCommand(uint8_t vId, const String& device, const String& valve,
@@ -720,14 +974,14 @@ void enqueueValveCommand(uint8_t vId, const String& device, const String& valve,
     }
 
     MeshJob j = {};
-    j.kind  = MK_CMD;
-    j.vId   = vId;
-    j.msgId = newMsgId();
+    j.kind      = MK_CMD;
+    j.vId       = vId;
+    j.msgId     = newMsgId();
 
     StaticJsonDocument<256> doc;
     doc["type"]    = "command_broadcast";
     doc["UId"]     = DEVICE_ID;
-    doc["VId"]     = vId;
+    doc["VId"]     = j.vId;
     doc["msgId"]   = j.msgId;
     doc["hop"]     = MESH_HOP_COUNT;
     doc["device"]  = device;
@@ -792,7 +1046,30 @@ void mqttCallbackRaw(char* topic, byte* payload, unsigned int len) {
     mqttCallback(topic, (const uint8_t*)payload, (uint32_t)len);
 }
 
+// QoS 1 is "at least once": AWS may deliver the same message twice (e.g. after a
+// reconnect). Identical topic+payload seen within MQTT_DUP_WINDOW_MS is ignored.
+// The app's own 2-minute resends are outside the window and still handled.
+#define MQTT_DUP_WINDOW_MS  30000UL
+static bool mqttIsDuplicate(const char* topic, const uint8_t* payload, uint32_t len) {
+    static uint32_t hashes[8] = {};
+    static uint32_t seenAt[8] = {};
+    static uint8_t  cursor    = 0;
+    uint32_t h = 2166136261UL;                               // FNV-1a
+    for (const char* t = topic; *t; t++) { h ^= (uint8_t)*t; h *= 16777619UL; }
+    for (uint32_t i = 0; i < len; i++)    { h ^= payload[i];  h *= 16777619UL; }
+    uint32_t now = millis();
+    for (uint8_t i = 0; i < 8; i++)
+        if (seenAt[i] && hashes[i] == h && now - seenAt[i] < MQTT_DUP_WINDOW_MS) return true;
+    hashes[cursor] = h; seenAt[cursor] = now ? now : 1;
+    cursor = (cursor + 1) % 8;
+    return false;
+}
+
 void mqttCallback(const char* topic, const uint8_t* payload, uint32_t len) {
+    if (mqttIsDuplicate(topic, payload, len)) {
+        Serial.printf("⏭ Duplicate MQTT delivery on [%s] — ignored\n", topic);
+        return;
+    }
     char msgBuf[512];
     uint32_t n = (len < sizeof(msgBuf) - 1) ? len : sizeof(msgBuf) - 1;
     memcpy(msgBuf, payload, n);
@@ -825,6 +1102,26 @@ void mqttCallback(const char* topic, const uint8_t* payload, uint32_t len) {
     const char* device = doc["device"] | "";
 
     if (doc.containsKey("valve")) {
+        // ---- Multi-target: "VIds":[1,3,7] ----
+        uint16_t mask = 0;
+        if (doc["VIds"].is<JsonArray>()) {
+            for (JsonVariant v : doc["VIds"].as<JsonArray>()) {
+                int id = v.as<int>();
+                if (id >= 1 && id <= MAX_VALVES) mask |= (1u << id);
+            }
+        }
+        if (mask) {
+            const char* valve = doc["valve"]   | "";
+            const char* cmd   = doc["command"] | "";
+            const char* fid   = doc["FId"]     | "";
+            const char* bid   = doc["BId"]     | "";
+            if (!strlen(valve)) { Serial.println("⚠️ Missing 'valve' value"); return; }
+            for (uint8_t v = 1; v <= MAX_VALVES; v++)          // one routed job per valve
+                if ((mask >> v) & 1) enqueueValveCommand(v, device, valve, cmd, fid, bid);
+            return;
+        }
+
+        // ---- Single target ----
         int vId = parseVId(doc);
         if (vId < 1 || vId > MAX_VALVES) {
             Serial.println("⚠️ command_broadcast: missing/invalid VId for valve command");
@@ -850,17 +1147,12 @@ void mqttCallback(const char* topic, const uint8_t* payload, uint32_t len) {
 }
 
 // =============================================================================
-//  SECTION 19b — OTA HANDLING  (same packets and messages as v6.0)
+//  SECTION 19b — OTA HANDLING
 //
 //  "OTA/mode" payload from AWS:
-//  {
-//    "UId": "66", "FId": "...", "BId": "...",
-//    "device": "valve node" | "motor node" | "VMC gateway",
-//    "VId": 7,                       // valve node only (1..15)
-//    "wifi_ssid": "farm-ap",         // forwarded to the node
-//    "wifi_pass": "secret",
-//    "url": "https://.../node.bin"
-//  }
+//  { "UId":"66","FId":"...","BId":"...",
+//    "device":"valve node"|"motor node"|"VMC gateway",
+//    "VId":7, "wifi_ssid":"farm-ap","wifi_pass":"secret","url":"https://.../node.bin" }
 // =============================================================================
 
 void publishOtaAck(bool success, const char* deviceId, const char* nodeType, const char* detail) {
@@ -873,7 +1165,6 @@ void publishOtaAck(bool success, const char* deviceId, const char* nodeType, con
     queueMqttDoc(publish_ota_topic, doc, success ? "ota_ack" : "ota_no_ack");
 }
 
-// Builds the v6.0 "ota" packet (VId 1..15 for a valve, 0 for the motor).
 void enqueueMeshOta(DynamicJsonDocument& doc, int vId, bool motorMesh) {
     const char* deviceType = doc["device"] | "";
     const char* url = doc["url"] | "";
@@ -1035,17 +1326,23 @@ bool syncTime() {
 }
 
 bool mqttConnectOnce() {
-    if (!mqtt.connect(client_id)) {
+    // Full PubSubClient overload; the last argument is cleanSession.
+    if (!mqtt.connect(client_id, nullptr, nullptr, nullptr, 0, false, nullptr, MQTT_CLEAN_SESSION)) {
         Serial.printf("❌ MQTT connect failed, state %d\n", mqtt.state());
         return false;
     }
-    mqtt.subscribe(subscribe_topic, 0);
-    mqtt.subscribe(ota_subscribe_topic, 0);
+    bool ok = mqtt.subscribe(subscribe_topic, MQTT_SUB_QOS);
+    ok      = mqtt.subscribe(ota_subscribe_topic, MQTT_SUB_QOS) && ok;
+    if (!ok) {
+        Serial.println("❌ MQTT subscribe failed — check the AWS IoT policy");
+        mqtt.disconnect();
+        return false;
+    }
     return true;
 }
 
 // =============================================================================
-//  SECTION 21 — MQTT TASK  (Core 1, pri 3)  — unchanged from v6.0
+//  SECTION 21 — MQTT TASK  (Core 1, pri 3)  — same as gateway v6.1
 // =============================================================================
 
 void mqttTask(void* param) {
@@ -1312,7 +1609,8 @@ void handleMeshAck(DynamicJsonDocument& loraDoc, uint8_t srcNode) {
             Serial.println("⏭ ack: VId:0 is reserved for motor OTA only — dropping");
             return;
         }
-        if (!x.active || j.kind != MK_CMD || j.vId != vId || j.msgId != replyTo) {
+        bool targeted = (j.vId == vId);
+        if (!x.active || j.kind != MK_CMD || !targeted || j.msgId != replyTo) {
             Serial.printf("⏭ Stale/duplicate ACK VId:%d (no matching command in flight)\n", vId);
             return;
         }
@@ -1326,7 +1624,6 @@ void handleMeshAck(DynamicJsonDocument& loraDoc, uint8_t srcNode) {
         snprintf(result, sizeof(result), "V%d ACK %u/%d", vId, x.attempt, MESH_ATTEMPTS);
         setRetryResult(result);
 
-        // Same relay_ack as v6.0.
         StaticJsonDocument<448> mqttDoc;
         mqttDoc["type"]   = "relay_ack";
         mqttDoc["UId"]    = DEVICE_ID;
@@ -1347,11 +1644,12 @@ void handleMeshAck(DynamicJsonDocument& loraDoc, uint8_t srcNode) {
         if (loraDoc.containsKey("ib"))  mqttDoc["ib"]  = loraDoc["ib"];
         if (loraDoc.containsKey("cs"))  mqttDoc["cs"]  = loraDoc["cs"];
 
-        Serial.printf("✅ ACK matched — VId:%d msgId:%lu attempt:%u/3\n",
-                      vId, (unsigned long)replyTo, x.attempt);
+        Serial.printf("✅ ACK matched — VId:%d msgId:%lu attempt:%u/%d\n",
+                      vId, (unsigned long)replyTo, x.attempt, MESH_ATTEMPTS);
         if (!loraDoc.containsKey("bv"))
             Serial.printf("⚠️ VId:%d sent no battery readings — check its INA219\n", vId);
         queueMqttDoc(publish_topic, mqttDoc, "relay_ack");
+
         meshFinish();
         return;
     }
@@ -1364,7 +1662,6 @@ void handleMeshAck(DynamicJsonDocument& loraDoc, uint8_t srcNode) {
         bool matches = x.active && j.kind == MK_OTA && j.msgId == replyTo &&
                        ((vId == 0 && j.motorMesh) || (vId >= 1 && !j.motorMesh && j.vId == vId));
         if (!matches) {
-            // Node v4.6 reports a failed download after the job has finished.
             if (!ok) {
                 Serial.printf("⚠️ Late OTA failure from VId:%d — %s\n", vId, detail);
                 publishOtaAck(false, DEVICE_ID, vId == 0 ? "motor node" : "valve node", detail);
@@ -1410,6 +1707,18 @@ void handleLoRaPower(DynamicJsonDocument& loraDoc) {
 //  SECTION 25 — PACKET PROCESSING
 // =============================================================================
 
+// Link ACKs use meshTxQueue: the LoRa task keeps servicing it while a
+// valve-mesh transaction is active.
+void sendGatewayLinkAck(uint8_t dest, uint32_t packetId) {
+    StaticJsonDocument<96> d;
+    d["type"]="link_ack"; d["UId"]=DEVICE_ID; d["ackTo"]=packetId;
+    LoRaTxPacket tx;
+    tx.dest=dest; tx.src=NODE3_ID;
+    tx.len=(uint16_t)serializeJson(d,(char*)tx.buf,sizeof(tx.buf));
+    if (tx.len && xQueueSend(meshTxQueue,&tx,0)!=pdTRUE)
+        Serial.println("[MESH] Could not queue gateway hop ACK");
+}
+
 void processRxPacket(LoRaRxPacket& pkt) {
     String payload((char*)pkt.buf, pkt.len);
     payload.trim();
@@ -1433,6 +1742,24 @@ void processRxPacket(LoRaRxPacket& pkt) {
 
     const char* type = doc["type"] | "";
 
+    if (strcmp(type,"route_adv")==0) {
+        handleRouteAdvertisement(doc,pkt.rssi);
+        if (pkt.dest==NODE3_ID && doc["msgId"].is<uint32_t>())
+            sendGatewayLinkAck(pkt.src,doc["msgId"].as<uint32_t>());
+        return;
+    }
+    if (strcmp(type,"link_ack")==0) {
+        uint32_t ackTo=doc["ackTo"]|0;
+        bool expectedSource = meshTxn.active && !meshTxn.job.motorMesh &&
+                              pkt.src == meshTxn.lastPkt.dest;
+        if (meshTxn.active && ackTo==meshTxn.job.msgId &&
+            (meshTxn.job.motorMesh || expectedSource)) {
+            meshTxn.hopAcked=true;
+            Serial.printf("[MESH] First-hop ACK received for msgId:%lu\n",(unsigned long)ackTo);
+        }
+        return;
+    }
+
     // Our own commands / OTA relayed back by the valve nodes — nothing to do.
     if (strcmp(type, "command_broadcast") == 0 || strcmp(type, "ota") == 0) return;
 
@@ -1441,10 +1768,14 @@ void processRxPacket(LoRaRxPacket& pkt) {
     Serial.printf("   Payload: %s\n", payload.c_str());
 
     if (strcmp(type, "ack") == 0) {
+        if (pkt.dest==NODE3_ID && doc["msgId"].is<uint32_t>())
+            sendGatewayLinkAck(pkt.src,doc["msgId"].as<uint32_t>());
         if (doc.containsKey("VId")) handleMeshAck(doc, pkt.src);
         else                        handleLoRaAck(doc, pkt.src);
     }
     else if (strcmp(type, "ota_ack") == 0) {
+        if (pkt.dest==NODE3_ID && doc["msgId"].is<uint32_t>())
+            sendGatewayLinkAck(pkt.src,doc["msgId"].as<uint32_t>());
         if (doc.containsKey("VId")) handleMeshAck(doc, pkt.src);
         else Serial.println("⏭ ota_ack without VId — ignoring");
     }
@@ -1468,11 +1799,11 @@ void appTask(void* param) {
         while (xQueueReceive(rxQueue, &pkt, 0) == pdTRUE) processRxPacket(pkt);
 
         uint32_t now = millis();
+        static uint32_t lastBeaconMs = 0;
+        if (!meshBusy && now - lastBeaconMs >= BEACON_MS) { lastBeaconMs = now; sendGatewayBeacon(); }
 
-        // Valve mesh + motor OTA — one job at a time.
         meshTick();
 
-        // Motor command retries (fixed address).
         {
             PendingCmd& p = pendingCmd[PENDING_MOTOR_IDX];
             if (p.active && now >= p.nextRetryMs) {
@@ -1560,7 +1891,6 @@ void oledDrawSignalBars(int x, int y, int barsFilled, int maxBars = 4) {
     }
 }
 
-// "V9 TRY 2/3 14s +3" while a mesh job runs; motor countdown; else last result.
 void buildRetryLine(char* line, size_t size) {
     uint32_t now = millis();
     unsigned waiting = (unsigned)uxQueueMessagesWaiting(meshJobQueue);
@@ -1570,7 +1900,7 @@ void buildRetryLine(char* line, size_t size) {
         int32_t left = (int32_t)(meshTxn.deadline - now);
         long secs = left <= 0 ? 0 : (left + 999) / 1000;
         char who[8];
-        if (j.motorMesh)          snprintf(who, sizeof(who), "MOTA");
+        if (j.motorMesh)           snprintf(who, sizeof(who), "MOTA");
         else if (j.kind == MK_OTA) snprintf(who, sizeof(who), "OTA%u", j.vId);
         else                       snprintf(who, sizeof(who), "V%u", j.vId);
         int n = snprintf(line, size, "%s TRY %u/%d %lds", who, meshTxn.attempt, MESH_ATTEMPTS, secs);
@@ -1652,11 +1982,14 @@ void displayTask(void* param) {
 // =============================================================================
 
 void printDiagnostics() {
-    Serial.println("\n══════════ GATEWAY v6.1 (smart mesh) DIAGNOSTICS ══════════");
+    Serial.println("\n══════════ GATEWAY v8.1 (WiFi, hybrid unicast mesh) DIAGNOSTICS ══════════");
     Serial.printf("  LoRa RX total:     %lu\n", diag.rxTotal);
     Serial.printf("  RX dest drops:     %lu\n", diag.rxDroppedDest);
     Serial.printf("  RX JSON drops:     %lu\n", diag.rxDroppedJson);
     Serial.printf("  LoRa TX sent:      %lu\n", diag.txSent);
+    Serial.printf("  LoRa TX failed:    %lu\n", diag.txFailed);
+    Serial.printf("  LoRa CRC errors:   %lu\n", (unsigned long)LoRa.crcErrors());
+    Serial.printf("  LBT deferrals:     %lu\n", diag.lbtDeferrals);
     Serial.printf("  TX queue full:     %lu\n", diag.txQueueFull);
     Serial.printf("  Retries:           %lu\n", diag.cmdRetries);
     Serial.printf("  ACK attempt 1/2/3: %lu / %lu / %lu\n",
@@ -1666,7 +1999,7 @@ void printDiagnostics() {
                   (unsigned)uxQueueMessagesWaiting(meshJobQueue), MESH_JOB_QUEUE_DEPTH,
                   diag.meshJobsDropped);
     Serial.printf("  App repeats ignored: %lu\n", diag.meshRepeatsIgnored);
-    Serial.printf("  Mesh timeout:      %lu ms per attempt\n", (unsigned long)meshTimeoutMs());
+    Serial.printf("  Route timeout (1 hop): %lu ms\n", (unsigned long)routeTimeoutMs(1));
     Serial.printf("  MQTT pub OK/fail:  %lu / %lu\n", diag.mqttPubOk, diag.mqttPubFail);
     Serial.printf("  MQTT reconnects:   %lu\n", diag.mqttReconnects);
     Serial.printf("  WiFi reconnects:   %lu\n", diag.wifiReconnects);
@@ -1707,8 +2040,8 @@ void setup() {
         display.setTextColor(SSD1306_WHITE);
         display.setCursor(20, 20);
         display.println("AgriInverse GW");
-        display.setCursor(14, 35);
-        display.println("v6.1 smart mesh");
+        display.setCursor(8, 35);
+        display.println("RadioHead WiFi mesh");
         display.display();
         Serial.println("✅ OLED ready");
     } else {
@@ -1732,6 +2065,10 @@ void setup() {
     }
 
     LoRa.setPins(LORA_SS, LORA_RST, LORA_DIO0);
+#if !MOTOR_USES_RADIOHEAD
+    LoRa.addRawAddress(NODE6_ID);       // motor node: Arduino-LoRa, no RadioHead header
+    LoRa.addRawAddress(BROADCAST_ID);   // motor OTA (0xD1)
+#endif
     if (!LoRa.begin(LORA_FREQ)) {
         Serial.println("❌ LoRa init failed — halting");
         while (true) vTaskDelay(pdMS_TO_TICKS(1000));
@@ -1751,7 +2088,7 @@ void setup() {
     xTaskCreatePinnedToCore(displayTask, "Display", 4096,  NULL, 1, &displayTaskHandle, 1);
     xTaskCreatePinnedToCore(otaTask,     "OTA",     8192,  NULL, 1, &otaTaskHandle,     1);
 
-    Serial.println("✅ AgriInverse gateway v6.1 (smart mesh) started");
+    Serial.println("✅ AgriInverse RadioHead gateway (WiFi, unicast mesh) started");
     vTaskSuspend(NULL);
 }
 
