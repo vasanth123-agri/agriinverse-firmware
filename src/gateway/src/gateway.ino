@@ -64,7 +64,7 @@
 #include <TinyGsmClient.h>
 #include <ArduinoJson.h>
 #include <SPI.h>
-#include "RadioHeadCompat.h"     // v2 polling driver (replaces RadioHeadCompat.h), no interrupts
+#include "AgriLoRaRadio.h"     // v2 polling driver (replaces RadioHeadCompat.h), no interrupts
 #include <Wire.h>
 #include <Adafruit_GFX.h>
 #include <Adafruit_SSD1306.h>
