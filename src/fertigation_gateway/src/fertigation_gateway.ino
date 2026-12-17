@@ -1,5 +1,5 @@
 // ================================================================
-//  Agri Inverse — Fertigation Gateway (GSM-only, AWS IoT Core)  v1.2 (OTA)
+//  Agri Inverse — Fertigation Gateway (GSM-only, AWS IoT Core)  v1.3 (OTA)
 //  Bridges: Node <--LoRa--> Gateway <--GSM/MQTT/TLS--> AWS IoT Core
 //
 //  Topics:
@@ -105,6 +105,9 @@ struct SelfOtaJob { char ssid[64]; char pass[64]; char url[220]; };
 // ================================================================
 #define GW_DEVICE_ID  "66"
 #define FERT_UNIT_ID  "FId1"    // must match node's MY_DEVICE
+// Fallback IDs, used until the node's own IDs are learned over LoRa
+#define GW_FID        "cmswukkav000d420ine0pfxmw"
+#define GW_BID        "cmswuklzh000h420ih0axdrgj"
 
 // ================================================================
 //  GSM MODEM PINS (A7670)
@@ -564,10 +567,10 @@ void handleOtaCommand(const char* payload, uint32_t len) {
 // ================================================================
 void sendPowerOnAnnouncement() {
   StaticJsonDocument<256> d;
-  d["device"] = nodeId.valid ? nodeId.device : "unknown";
-  d["UId"]    = nodeId.valid ? nodeId.UId    : "unknown";
-  d["FId"]    = nodeId.valid ? nodeId.FId    : "unknown";
-  d["BId"]    = nodeId.valid ? nodeId.BId    : "unknown";
+  d["device"] = FERT_UNIT_ID;
+  d["UId"]    = GW_DEVICE_ID;
+  d["FId"]    = nodeId.FId[0] ? nodeId.FId : GW_FID;
+  d["BId"]    = nodeId.BId[0] ? nodeId.BId : GW_BID;
   d["type"]   = "power_on";
   d["ts"]     = (uint32_t)(millis() / 1000UL);
   String out; serializeJson(d, out);
@@ -582,10 +585,10 @@ void requestInitialSetpoint() {
   if (initialSetupDone) return;
 
   StaticJsonDocument<256> d;
-  d["device"] = nodeId.valid ? nodeId.device : "unknown";
-  d["UId"]    = nodeId.valid ? nodeId.UId    : "unknown";
-  d["FId"]    = nodeId.valid ? nodeId.FId    : "unknown";
-  d["BId"]    = nodeId.valid ? nodeId.BId    : "unknown";
+  d["device"] = FERT_UNIT_ID;
+  d["UId"]    = GW_DEVICE_ID;
+  d["FId"]    = nodeId.FId[0] ? nodeId.FId : GW_FID;
+  d["BId"]    = nodeId.BId[0] ? nodeId.BId : GW_BID;
   d["type"]   = "alert";
   d["e_stop"] = false; d["session_locked"] = false; d["failsafe"] = false;
   d["alert_code"] = 0; d["ph_partial"] = false; d["cloud_online"] = true;
@@ -943,7 +946,7 @@ void mqttTask(void* param) {
 void setup() {
   Serial.begin(115200);
   delay(1000);
-  Serial.println("\n=== Agri Inverse Fertigation Gateway — GSM/AWS build (OTA v1.2) ===");
+  Serial.println("\n=== Agri Inverse Fertigation Gateway — GSM/AWS build (OTA v1.3) ===");
 
   rxQueue      = xQueueCreate(8, sizeof(LoRaRxPacket));
   txQueue      = xQueueCreate(8, sizeof(LoraTxPacket));
