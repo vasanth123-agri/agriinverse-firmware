@@ -125,7 +125,7 @@ public:
   int   rssi()             { return (int)readReg(REG_RSSI) - (_freq < 525000000L ? 164 : 157); }
   uint32_t crcErrors() const { return _crcErrors; }
 
-  // Channel activity detection, polled (≈2 ms at SF7/BW125). Leaves the radio in RX.
+  // Channel activity detection, polled (≈2 ms at SF7, ≈8 ms at SF9, BW125). Leaves the radio in RX.
   // A packet already being received counts as "busy" and is not disturbed.
   bool isChannelActive() {
     if (!_ok) return false;
@@ -216,7 +216,7 @@ private:
   };
   static const uint8_t  RH_HDR_LEN    = 4;
   static const uint8_t  MAX_APP_LEN   = 251;   // 255 - RadioHead header
-  static const uint32_t TX_TIMEOUT_MS = 2000;  // 255 B @ SF7/BW125 ≈ 400 ms
+  static const uint32_t TX_TIMEOUT_MS = 4000;  // 255 B: ≈ 0.4 s @ SF7, ≈ 1.3 s @ SF9, ≈ 2.4 s @ SF10 (BW125)
 
   int _cs, _dio0, _rst = -1;
   bool _ok = false;
