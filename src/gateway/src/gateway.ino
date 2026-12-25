@@ -208,7 +208,7 @@ static auto& HwSerial = Serial;
 //  SECTION 1 — IDENTITY & PINS
 // =============================================================================
 
-#define DEVICE_ID    "74"
+#define DEVICE_ID    "66"
 
 #define MODEM_RX     16
 #define MODEM_TX     17
