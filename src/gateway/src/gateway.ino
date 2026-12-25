@@ -82,7 +82,7 @@
 //  SECTION 1 — IDENTITY & PINS
 // =============================================================================
 
-#define DEVICE_ID    "74"
+#define DEVICE_ID    "66"
 
 #define LORA_SS      5
 #define LORA_RST     14
